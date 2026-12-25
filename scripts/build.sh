@@ -29,6 +29,7 @@ PATCH_FILES=(
   glimmer-v070-zero-fallback.patch
   glimmer-v070-srpf-sched.patch
   glimmer-v073-swa-donor-guard.patch
+  glimmer-v080-perf-pack.patch
 )
 PATCH_SHAS=(
   8c469cf8338ea196b03c36d6c8f84667d71b90280475822e84ecc6e5a961db43
@@ -41,20 +42,21 @@ PATCH_SHAS=(
   f3f96b80758d7f0d1b69f67cf4bb677ca446018b6d951c082ca467d3e4c5d908
   ae1632c6cf2e71834906247c84a051a2b779e6b66357e1f28ff4e1114c9437a2
   acc27763b9c6775a07ac51d3d347f98c65eab4b01973be639a560035b5e94a67
+  4d12a658797ea240694625d7f19eb9fdd57f0a9b384fdf619e21e0f8be1071a6
 )
 
 # Same patched-source hashes verified by scripts/build.ps1. They prove the Linux
 # patch application produced byte-identical inputs to the tested Windows build.
 CUDA_EXPECTED=(
-  "smallops.cu:8ec42e881b937634655bb0a3d425fdf96b037a112ab052f718efc85d8681b1ae"
-  "smallops-fattn.cuh:dee3f84edc39d33869156f52e44ccd3591124e4219f0a5504d7f2f9d05fc9e52"
+  "smallops.cu:e8f8ceb7f0e74c258e1ebbc26d0e2d55619db3f091261b572bbcc2dfbe7d8886"
+  "smallops-fattn.cuh:e70381b33188a2cb4551efa04f01d71975fb4b6b96a0c10b5553b4105d2fb6da"
   "smallops-kernels.cuh:6dd86d2ccc12110d05d1a94b6ebdfdd7e14931b0be74567a8569383f4fcea3eb"
   "u4.cu:bf5901ea81f9b63ad5b630e6b4235795afd465a7d7ae5cac5ba7df04430b5a1f"
   "u4-kernels.cuh:085a9e1d5a84279b8889644b48d0330582652716ce21d13fce15a329cadfe2f2"
   "bf16.cu:89b5d5b781cdbf6a5260b3e044139b8dd748143fa92700902490f1dcd8ee2b2f"
   "bf16.cuh:cf27ec022a2b46d4323c87ce1e4135e5716e77c59dea4cfa7eae8239d73a0136"
   "batch-copy.cu:fce09d1db18d57865eb08871c25f4c8727b4de9ca80859350d88861703df0743"
-  "glimmer-prefill-w8a8.cu:ee67ce8c9d70077e0032a1839572b1dfb1578e68b24b07ce34b7e0a2a448e451"
+  "glimmer-prefill-w8a8.cu:94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e"
   "hidraft.cu:22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8"
   "hidraft.cuh:7bc92a010a32858c372e96c9eea5083717be45456f4b38c2fa6bf8baee3f00cf"
 )
@@ -178,7 +180,8 @@ PATCH_SUM="$(cat "$PATCH_DIR"/glimmer-turbo.patch "$PATCH_DIR"/glimmer-w8-attn.p
   "$PATCH_DIR"/glimmer-v030-longctx.patch "$PATCH_DIR"/glimmer-nothink-parser.patch \
   "$PATCH_DIR"/glimmer-v040-1m-concurrency-sm86.patch "$PATCH_DIR"/glimmer-v041-compact-mask-guards.patch \
   "$PATCH_DIR"/glimmer-v060-w8a8-hidraft-maskfree-swarm.patch "$PATCH_DIR"/glimmer-v070-zero-fallback.patch \
-  "$PATCH_DIR"/glimmer-v070-srpf-sched.patch "$PATCH_DIR"/glimmer-v073-swa-donor-guard.patch | sha256sum | awk '{print $1}')"
+  "$PATCH_DIR"/glimmer-v070-srpf-sched.patch "$PATCH_DIR"/glimmer-v073-swa-donor-guard.patch \
+  "$PATCH_DIR"/glimmer-v080-perf-pack.patch | sha256sum | awk '{print $1}')"
 
 need_extract=0
 if ((FORCE)); then
@@ -212,7 +215,7 @@ if ((need_extract)); then
   echo "[build] applying ${#PATCH_FILES[@]} patches..."
   for p in "${PATCH_FILES[@]}"; do
     ws="--whitespace=nowarn"
-    if [[ "$p" == glimmer-v060-* || "$p" == glimmer-v07* ]]; then ws="--whitespace=error-all"; fi
+    if [[ "$p" == glimmer-v060-* || "$p" == glimmer-v07* || "$p" == glimmer-v08* ]]; then ws="--whitespace=error-all"; fi
     (cd "$tmp" && git apply "$ws" "$PATCH_DIR/$p") || die "failed to apply $p"
   done
   verify_patched_source "$tmp"

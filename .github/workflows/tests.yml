@@ -15,7 +15,7 @@ jobs:
       - name: Install proxy deps
         run: python -m pip install -r proxy/requirements.txt numpy
       - name: Python syntax gate
-        run: python -m py_compile bench/fast_roi_bench.py proofs/verify_kernel_proofs.py proofs/verify_cascade_lse.py proofs/verify_q4u_wht256.py proofs/verify_u4_p2_p1.py proofs/verify_ze_suffix.py scripts/build_glimmer_pmi.py tests/test_fast_roi_bench.py tests/test_repo.py tests/test_compat.py proxy/anthropic_compat_proxy.py
+        run: python -m py_compile bench/fast_roi_bench.py proofs/verify_kernel_proofs.py proofs/verify_cascade_lse.py proofs/verify_q4u_wht256.py proofs/verify_u4_p2_p1.py proofs/verify_ze_suffix.py proofs/verify_v080_perf_pack.py scripts/build_glimmer_pmi.py tests/test_fast_roi_bench.py tests/test_repo.py tests/test_compat.py proxy/anthropic_compat_proxy.py
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Verify patch chain on pinned llama.cpp
@@ -41,11 +41,11 @@ jobs:
             'glimmer-nothink-parser.patch','glimmer-v040-1m-concurrency-sm86.patch',
             'glimmer-v041-compact-mask-guards.patch','glimmer-v060-w8a8-hidraft-maskfree-swarm.patch',
             'glimmer-v070-zero-fallback.patch','glimmer-v070-srpf-sched.patch',
-            'glimmer-v073-swa-donor-guard.patch'
+            'glimmer-v073-swa-donor-guard.patch','glimmer-v080-perf-pack.patch'
           )
           foreach ($p in $patches) {
             $pp = Join-Path $env:GITHUB_WORKSPACE "patches/$p"
-            $ws = if ($p -like 'glimmer-v06*' -or $p -like 'glimmer-v07*') { '--whitespace=error-all' } else { '--whitespace=nowarn' }
+            $ws = if ($p -like 'glimmer-v06*' -or $p -like 'glimmer-v07*' -or $p -like 'glimmer-v08*') { '--whitespace=error-all' } else { '--whitespace=nowarn' }
             & git -C $stage apply --check $ws $pp
             if ($LASTEXITCODE -ne 0) { throw "git apply --check failed: $p" }
             & git -C $stage apply $ws $pp
@@ -67,14 +67,17 @@ jobs:
             @('tests/CMakeLists.txt','test-q4u-w8a8.cpp'),
             @('tools/mtmd/mtmd.cpp','zero-fallback'),
             @('tools/server/server-context.cpp','prompt_skips'),
-            @('tools/server/server-context.cpp','has_prefix_cells')
+            @('tools/server/server-context.cpp','has_prefix_cells'),
+            @('common/spec-recycle.h','common_token_recycler'),
+            @('ggml/src/ggml-cuda/smallops.cu','smallops_attn_q8blk_maskfree_sparge'),
+            @('ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu','GLIMMER_W8A8_MAX_M_SLICE')
           )
           foreach ($c in $checks) {
             if (-not (Select-String -LiteralPath (Join-Path $stage $c[0]) -SimpleMatch $c[1] -Quiet)) {
               throw "missing marker $($c[1]) in $($c[0])"
             }
           }
-          Write-Host 'PATCH_CHAIN_OK: 10 patches applied; v0.6.0 and v0.7.x markers verified'
+          Write-Host 'PATCH_CHAIN_OK: 11 patches applied; v0.6.0, v0.7.x, and v0.8.0 markers verified'
 
   linux-scripts:
     runs-on: ubuntu-latest
@@ -100,9 +103,9 @@ jobs:
                    glimmer-nothink-parser.patch glimmer-v040-1m-concurrency-sm86.patch \
                    glimmer-v041-compact-mask-guards.patch glimmer-v060-w8a8-hidraft-maskfree-swarm.patch \
                    glimmer-v070-zero-fallback.patch glimmer-v070-srpf-sched.patch \
-                   glimmer-v073-swa-donor-guard.patch; do
+                   glimmer-v073-swa-donor-guard.patch glimmer-v080-perf-pack.patch; do
             case "$p" in
-              glimmer-v06*|glimmer-v07*) ws=--whitespace=error-all ;;
+              glimmer-v06*|glimmer-v07*|glimmer-v08*) ws=--whitespace=error-all ;;
               *) ws=--whitespace=nowarn ;;
             esac
             pp="$GITHUB_WORKSPACE/patches/$p"
@@ -111,9 +114,9 @@ jobs:
           done
           cd "$stage"
           sha256sum -c <<'EOF'
-          ee67ce8c9d70077e0032a1839572b1dfb1578e68b24b07ce34b7e0a2a448e451  ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
+          94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e  ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
           22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8  ggml/src/ggml-cuda/hidraft.cu
-          8ec42e881b937634655bb0a3d425fdf96b037a112ab052f718efc85d8681b1ae  ggml/src/ggml-cuda/smallops.cu
+          e8f8ceb7f0e74c258e1ebbc26d0e2d55619db3f091261b572bbcc2dfbe7d8886  ggml/src/ggml-cuda/smallops.cu
           bf5901ea81f9b63ad5b630e6b4235795afd465a7d7ae5cac5ba7df04430b5a1f  ggml/src/ggml-cuda/u4.cu
           89b5d5b781cdbf6a5260b3e044139b8dd748143fa92700902490f1dcd8ee2b2f  ggml/src/ggml-cuda/bf16.cu
           EOF

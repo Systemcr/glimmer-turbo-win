@@ -1,0 +1,1602 @@
+diff --git a/common/spec-recycle.h b/common/spec-recycle.h
+new file mode 100644
+index 0000000..c93071a
+--- /dev/null
++++ b/common/spec-recycle.h
+@@ -0,0 +1,227 @@
++#pragma once
++
++// Zero-GPU-cost Online Token Recycler (Token Recycling, arXiv:2408.08696)
++// + lightweight fork-aware online trigram rescoring fallback when no static
++// GPMI table (DForkTree, arXiv:2611.12356) is configured.
++//
++// Design:
++//   - Two fixed-size power-of-two direct-mapped tables (262,144 entries each,
++//     8 B/entry = 4.0 MiB total, L3-cache resident, zero heap allocation on
++//     hot paths):
++//       * trigram table: (prev2, prev1) -> (next_tok, conf 1..7)
++//       * bigram  table: (prev1)        -> (next_tok, conf 1..7)
++//   - Populated for free from prompt tails on begin() and from verified target
++//     tokens + bonus token on accept().
++//   - Fills suffix_only (B = 5..32, e.g. -np 8) slots whenever SuffixDrafterV5
++//     misses, drafting up to max_k tokens in < 1 us CPU (0 ms GPU draft cost).
++//   - MSVC-safe C++17, zero external dependencies, no __int128, no VLAs.
++
++#include "llama.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++inline bool spec_recycle_enabled() {
++    const char * e = getenv("GLIMMER_SPEC_RECYCLE");
++    if (e == nullptr || e[0] == '\0') {
++        return true;
++    }
++    if (std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
++        std::strcmp(e, "no") == 0 || std::strcmp(e, "off") == 0) {
++        return false;
++    }
++    return true;
++}
++
++inline uint64_t common_recycle_splitmix64(uint64_t z) {
++    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
++    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
++    return z ^ (z >> 31);
++}
++
++struct common_token_recycler {
++    static constexpr uint32_t k_cap  = 1u << 18; // 262,144 entries * 8 B = 2.0 MiB per table
++    static constexpr uint32_t k_mask = k_cap - 1u;
++
++    struct entry {
++        uint32_t tag  = 0; // top 29 bits of hash + 3-bit confidence (1..7; 0 = empty)
++        int32_t  next = LLAMA_TOKEN_NULL;
++    };
++
++    std::vector<entry> tab2; // (prev1) -> next
++    std::vector<entry> tab3; // (prev2, prev1) -> next
++
++    common_token_recycler() {
++        tab2.resize(k_cap);
++        tab3.resize(k_cap);
++    }
++
++    void clear() {
++        std::fill(tab2.begin(), tab2.end(), entry{});
++        std::fill(tab3.begin(), tab3.end(), entry{});
++    }
++
++    static inline uint64_t hash1(llama_token a) {
++        return common_recycle_splitmix64((uint64_t) (uint32_t) a + 0x9E3779B97F4A7C15ULL);
++    }
++
++    static inline uint64_t hash2(llama_token a, llama_token b) {
++        return common_recycle_splitmix64((((uint64_t) (uint32_t) a) << 32) | (uint64_t) (uint32_t) b);
++    }
++
++    static inline uint32_t tag_of(uint64_t h) {
++        return (uint32_t) ((h >> 35) << 3); // top 29 bits shifted left by 3
++    }
++
++    static inline void update_slot(std::vector<entry> & tab, uint64_t h, llama_token nxt) {
++        if (nxt < 0 || tab.empty()) {
++            return;
++        }
++        entry & e = tab[(size_t) (h & k_mask)];
++        const uint32_t t = tag_of(h);
++        const uint32_t conf = e.tag & 7u;
++        if (conf != 0u && (e.tag & ~7u) == t) {
++            if (e.next == nxt) {
++                const uint32_t nconf = conf < 7u ? conf + 1u : 7u;
++                e.tag = t | nconf;
++            } else if (conf > 1u) {
++                e.tag = t | (conf - 1u);
++            } else {
++                e.next = nxt;
++                e.tag  = t | 1u;
++            }
++        } else {
++            e.next = nxt;
++            e.tag  = t | 1u;
++        }
++    }
++
++    static inline bool query_slot(const std::vector<entry> & tab, uint64_t h, uint32_t min_conf,
++                                  llama_token & nxt_out, uint32_t * conf_out = nullptr) {
++        if (tab.empty()) {
++            return false;
++        }
++        const entry & e = tab[(size_t) (h & k_mask)];
++        const uint32_t conf = e.tag & 7u;
++        if (conf < min_conf || (e.tag & ~7u) != tag_of(h) || e.next < 0) {
++            return false;
++        }
++        nxt_out = e.next;
++        if (conf_out) {
++            *conf_out = conf;
++        }
++        return true;
++    }
++
++    void observe_step(llama_token prev2, llama_token prev1, llama_token cur) {
++        if (cur < 0) {
++            return;
++        }
++        if (prev1 >= 0) {
++            update_slot(tab2, hash1(prev1), cur);
++            if (prev2 >= 0) {
++                update_slot(tab3, hash2(prev2, prev1), cur);
++            }
++        }
++    }
++
++    void observe_sequence(const llama_token * toks, size_t n, size_t max_tail = 4096) {
++        if (toks == nullptr || n < 2) {
++            return;
++        }
++        const size_t start = n > max_tail ? n - max_tail : 0;
++        for (size_t i = start + 1; i < n; ++i) {
++            const llama_token prev2 = (i >= start + 2) ? toks[i - 2] : LLAMA_TOKEN_NULL;
++            observe_step(prev2, toks[i - 1], toks[i]);
++        }
++    }
++
++    // Propose up to `max_k` tokens from the online transition tables without
++    // touching the GPU.  Prefers 3-gram (prev1, cur) -> next (conf >= 1) and
++    // falls back to 2-gram (cur) -> next (conf >= 2).
++    bool draft_chain(const std::vector<llama_token> & history, llama_token anchor,
++                     int32_t max_k, std::vector<llama_token> & out) const {
++        out.clear();
++        if (max_k <= 0 || anchor < 0) {
++            return false;
++        }
++        const int32_t cap = std::min<int32_t>(max_k, 7);
++        llama_token prev1 = LLAMA_TOKEN_NULL;
++        if (!history.empty()) {
++            if (history.back() == anchor) {
++                prev1 = history.size() >= 2 ? history[history.size() - 2] : LLAMA_TOKEN_NULL;
++            } else {
++                prev1 = history.back();
++            }
++        }
++        llama_token cur = anchor;
++        for (int32_t step = 0; step < cap; ++step) {
++            llama_token nxt = LLAMA_TOKEN_NULL;
++            bool ok = false;
++            if (prev1 >= 0) {
++                ok = query_slot(tab3, hash2(prev1, cur), 1u, nxt);
++            }
++            if (!ok) {
++                ok = query_slot(tab2, hash1(cur), 2u, nxt);
++            }
++            if (!ok || nxt < 0 || nxt == cur) {
++                break;
++            }
++            // avoid 2-token oscillation loops
++            if (step > 0 && nxt == prev1) {
++                break;
++            }
++            out.push_back(nxt);
++            prev1 = cur;
++            cur   = nxt;
++        }
++        return !out.empty();
++    }
++
++    // Lightweight fork-aware online rescoring fallback for spec-tree.cpp when
++    // no static GPMI table is loaded.  Boosts a candidate matching the online
++    // 3-gram (prev2, prev1) -> ids[k] prediction (stronger off-spine, matching
++    // DForkTree's fork-aware weighting) and renormalizes while preserving tail mass.
++    void rescore_row(const llama_token * ids, float * probs, int32_t n,
++                     llama_token prev2, llama_token prev1, bool on_spine) const {
++        if (ids == nullptr || probs == nullptr || n <= 1 || prev2 < 0 || prev1 < 0) {
++            return;
++        }
++        llama_token pred = LLAMA_TOKEN_NULL;
++        uint32_t conf = 0;
++        if (!query_slot(tab3, hash2(prev2, prev1), 1u, pred, &conf)) {
++            return;
++        }
++        int32_t hit = -1;
++        double sum_in = 0.0;
++        for (int32_t k = 0; k < n; ++k) {
++            if (probs[k] > 0.0f) {
++                sum_in += (double) probs[k];
++                if (ids[k] == pred) {
++                    hit = k;
++                }
++            }
++        }
++        if (hit < 0 || !(sum_in > 0.0)) {
++            return;
++        }
++        // Confidence-scaled multiplicative boost: modest on spine, stronger off-spine
++        const double base_boost = on_spine ? 1.20 : 1.55;
++        const double boost = 1.0 + (base_boost - 1.0) * std::min(1.0, (double) conf / 3.0);
++        const double delta = (double) probs[hit] * (boost - 1.0);
++        const double sum_new = sum_in + delta;
++        if (!(sum_new > 0.0)) {
++            return;
++        }
++        const double scale = sum_in / sum_new;
++        for (int32_t k = 0; k < n; ++k) {
++            if (probs[k] > 0.0f) {
++                const double v = (k == hit ? (double) probs[k] * boost : (double) probs[k]) * scale;
++                probs[k] = (float) v;
++            }
++        }
++    }
++};
+diff --git a/common/spec-tree.cpp b/common/spec-tree.cpp
+index c532962..a77774b 100644
+--- a/common/spec-tree.cpp
++++ b/common/spec-tree.cpp
+@@ -1,6 +1,7 @@
+ #include "spec-tree.h"
+ 
+ #include "spec-dfork-pmi.h"
++#include "spec-recycle.h"
+ #include "spec-suffix-v5.h"
+ #include "spec-ze.h"
+ 
+@@ -83,7 +84,8 @@ common_draft_tree_builder::options common_draft_tree_builder::options::from_env(
+     res.n_nodes = common_draft_tree_n();
+     res.ze      = spec_ze_enabled();
+     res.fitted  = env_int("SPEC_TREE_FIT", 1) != 0;
+-    res.suffix  = !spec_suffix_v5_enabled() && env_int("SPEC_TREE_SFX", 1) != 0;
++    const bool tree_echo = env_int("GLIMMER_TREE_ECHO", 1) != 0;
++    res.suffix  = (tree_echo || !spec_suffix_v5_enabled()) && env_int("SPEC_TREE_SFX", 1) != 0;
+     if (const char * e = getenv("SPEC_TREE_GROW")) {
+         if (sscanf(e, "%f,%f,%f", &res.grow[0], &res.grow[1], &res.grow[2]) != 3) {
+             fprintf(stderr, "%s: SPEC_TREE_GROW needs three numbers\n", __func__);
+@@ -116,18 +118,21 @@ bool common_draft_tree_builder::load_model(const std::string & path) {
+ }
+ 
+ void common_draft_tree_builder::set_history(const std::vector<llama_token> & prompt, llama_token id_last) {
++    static constexpr size_t HIST_TAIL_MAX = 32768;
+     const size_t n = prompt.size();
+     // the prompt grows by appending tokens between draft steps: check only the tail that can be new and reset on any other change
+-    bool reset = hist.size() > n + 1;
++    const size_t expected_end = hist_base + hist.size();
++    bool reset = hist_base > n || expected_end > n + 1;
+     if (!reset && !hist.empty()) {
+         const size_t m = hist.size();
+-        if (n > 0) {
+-            reset = hist[0] != prompt[0];
++        if (hist_base < n) {
++            reset = hist[0] != prompt[hist_base];
+         }
+         if (!reset) {
+-            reset = hist[m - 1] != (m - 1 < n ? prompt[m - 1] : id_last);
++            const size_t last_idx = hist_base + m - 1;
++            reset = hist[m - 1] != (last_idx < n ? prompt[last_idx] : id_last);
+         }
+-        if (!reset && m == n + 1) {
++        if (!reset && expected_end == n + 1) {
+             reset = hist.back() != id_last;
+         }
+     }
+@@ -135,15 +140,20 @@ void common_draft_tree_builder::set_history(const std::vector<llama_token> & pro
+         hist.clear();
+         prev.clear();
+         std::fill(last.begin(), last.end(), -1);
++        hist_base = n > HIST_TAIL_MAX ? n - HIST_TAIL_MAX : 0;
+     }
+-    for (size_t i = hist.size(); i <= n; ++i) {
++    for (size_t i = hist_base + hist.size(); i <= n; ++i) {
+         const llama_token t = i < n ? prompt[i] : id_last;
++        if (t < 0) {
++            continue;
++        }
+         if ((size_t) t >= last.size()) {
+-            last.resize(t + 1, -1);
++            last.resize((size_t) t + 1, -1);
+         }
++        const int32_t local_idx = (int32_t) hist.size();
+         hist.push_back(t);
+         prev.push_back(last[t]);
+-        last[t] = (int32_t) i;
++        last[t] = local_idx;
+     }
+ }
+ 
+@@ -327,20 +337,22 @@ void common_draft_tree_builder::fill_row(const lattice & lat, const options & op
+     }
+ }
+ 
+-// Zero-entropy log-weights for a row: lw[k] = (ze_beta / q[k]) * log(u),
++// Zero-entropy log-weights for a row: lw[k] = (beta_d / p_hat[k]) * log(u),
+ // where u is the deterministic exponential-race uniform for
+-// (ze_seed, ze_abs_pos + depth, ids[k]).  LSE-normalized into ze_lw so the
+-// weights are a proper log-distribution over the valid candidates;
+-// candidates with q[k] <= 1e-7f are skipped and get -INFINITY.
++// (ze_seed, ze_abs_pos + depth, ids[k]).  Uses calibrated r.p[k] when
++// opt.fitted is active (with gentle depth scaling reflecting marginal drift,
++// per DDTree/Bastion) and falls back to raw r.q[k] when unfitted.
+ void common_draft_tree_builder::ze_prepare_row(row & r, const options & opt, int32_t depth) const {
+     double lw[K_MAX + 1];
++    const float * dist = opt.fitted ? r.p : r.q;
++    const double beta_d = (double) opt.ze_beta * (opt.fitted ? (1.0 + 0.06 * (double) depth) : 1.0);
+     for (int32_t k = 0; k < r.n; ++k) {
+-        if (k >= K_MAX + 1 || r.q[k] <= 1e-7f) {
++        if (k >= K_MAX + 1 || dist[k] <= 1e-7f) {
+             r.ze_lw[k] = -INFINITY;
+             lw[k] = -INFINITY;
+         } else {
+             const double u = common_ze_exp_race_u(opt.ze_seed, opt.ze_abs_pos + (int64_t) depth, (uint64_t) r.ids[k]);
+-            lw[k] = (double) opt.ze_beta / (double) r.q[k] * std::log(u);
++            lw[k] = (beta_d / (double) dist[k]) * std::log(u);
+             r.ze_lw[k] = 0.0f;
+         }
+     }
+@@ -499,9 +511,12 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
+         if (nodes[v].depth < opt.depth_max) {
+             row & r = rows[v];
+             fill_row(lat, opt, nodes[v].depth, pred, hits[v], r);
++            float * rescore_dist = (opt.ze && opt.fitted) ? r.p : r.q;
+             if (pmi) {
+-                // rescore q for both zero-entropy and regular tree expansion; proposal-only, target verifies
+-                common_pmi_rescore_row(r.ids, r.q, r.n, m.prev2, m.prev1, m.on_spine, *pmi);
++                // rescore proposal distribution for both zero-entropy and regular tree expansion; target verifies losslessly
++                common_pmi_rescore_row(r.ids, rescore_dist, r.n, m.prev2, m.prev1, m.on_spine, *pmi);
++            } else if (opt.recycler != nullptr && spec_recycle_enabled()) {
++                opt.recycler->rescore_row(r.ids, rescore_dist, r.n, m.prev2, m.prev1, m.on_spine);
+             }
+             if (opt.ze) {
+                 ze_prepare_row(r, opt, nodes[v].depth);
+@@ -511,7 +526,7 @@ common_draft_tree common_draft_tree_builder::build(const lattice & lat, const op
+         }
+     };
+ 
+-    add(hist.back(), -1, 0, opt.ze ? 0.0f : 1.0f, -1);
++    add(hist.back(), -1, opt.root_pred, opt.ze ? 0.0f : 1.0f, -1);
+ 
+     while ((int32_t) nodes.size() < N && !queue.empty()) {
+         const entry e = queue.top();
+diff --git a/common/spec-tree.h b/common/spec-tree.h
+index b8e6fee..c6603c0 100644
+--- a/common/spec-tree.h
++++ b/common/spec-tree.h
+@@ -7,6 +7,8 @@
+ #include <utility>
+ #include <vector>
+ 
++struct common_token_recycler;
++
+ // Draft tree for one verification batch, built from a DFlash2 lattice.
+ //
+ // Verification at a node is lossless for any tree and any q as long as
+@@ -61,6 +63,8 @@ struct common_draft_tree_builder {
+         uint64_t ze_seed  = 0;
+         int64_t  ze_abs_pos = 0;
+         float   ze_beta   = 0.25f;
++        int32_t root_pred = 0;     // initial lattice predecessor row index at root (0 normal, k_match on lattice reuse)
++        const common_token_recycler * recycler = nullptr; // optional online trigram rescoring fallback when PMI is unset
+ 
+         static options from_env();
+     };
+@@ -102,6 +106,7 @@ private:
+     std::vector<llama_token> hist;
+     std::vector<int32_t>     prev; // previous position with the same token
+     std::vector<int32_t>     last; // last position of each token
++    size_t                   hist_base = 0; // prompt index corresponding to hist[0]
+ 
+     std::vector<float> model;
+ };
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index d15d579..aaf259e 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -11,6 +11,7 @@
+ #include "ngram-map.h"
+ #include "ngram-mod.h"
+ #include "sampling.h"
++#include "spec-recycle.h"
+ #include "spec-ze.h"
+ #include "../src/llama-hidraft.h"
+ 
+@@ -1847,6 +1848,41 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     // suffix drafter V5, one per sequence; zero GPU draft cost on a hit
+     std::vector<std::unique_ptr<common_suffix_drafter_v5>> suffix_v5;
+ 
++    // online Token Recycler (shared across all slots in this server instance)
++    common_token_recycler recycler;
++    std::vector<llama_tokens> last_draft_tokens;
++    std::vector<llama_token>  last_prev2;
++    std::vector<llama_token>  last_prev1;
++
++    // DFlash-2 high-confidence lattice remainder cache (PEARL-style skip of 1 GPU draft pass)
++    struct cached_lattice_state {
++        std::vector<float> data;
++        int32_t            n_rows       = 0;
++        llama_pos          pos0         = -1;
++        int32_t            reuse_streak = 0;
++        bool               valid        = false;
++    };
++    std::vector<cached_lattice_state> cached_lattices;
++
++    static bool env_flag_default_on(const char * name) {
++        const char * e = getenv(name);
++        if (e == nullptr || e[0] == '\0') {
++            return true;
++        }
++        return !(std::strcmp(e, "0") == 0 || std::strcmp(e, "false") == 0 ||
++                 std::strcmp(e, "no") == 0 || std::strcmp(e, "off") == 0);
++    }
++
++    static float env_float(const char * name, float def) {
++        const char * e = getenv(name);
++        if (e == nullptr || e[0] == '\0') {
++            return def;
++        }
++        char * end = nullptr;
++        const float v = std::strtof(e, &end);
++        return (end != e && std::isfinite(v)) ? v : def;
++    }
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+@@ -1854,6 +1890,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
+         tree_builders.resize(tree_opt.n_nodes > 0 ? n_seq : 0);
++        last_draft_tokens.resize(n_seq);
++        last_prev2.assign(n_seq, LLAMA_TOKEN_NULL);
++        last_prev1.assign(n_seq, LLAMA_TOKEN_NULL);
++        cached_lattices.resize(n_seq);
+         GGML_ASSERT(tree_builders.empty() || selector_top_k <= common_draft_tree_builder::K_MAX);
+ 
+         {
+@@ -1905,6 +1945,15 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            cached_lattices[seq_id].valid = false;
++            cached_lattices[seq_id].reuse_streak = 0;
++            last_draft_tokens[seq_id].clear();
++            const size_t pn = prompt.size();
++            last_prev2[seq_id] = pn >= 2 ? prompt[pn - 2] : LLAMA_TOKEN_NULL;
++            last_prev1[seq_id] = pn >= 1 ? prompt[pn - 1] : LLAMA_TOKEN_NULL;
++            if (spec_recycle_enabled() && pn >= 2) {
++                recycler.observe_sequence(prompt.data(), pn, 4096);
++            }
+         }
+ 
+         if (seq_id >= 0 && seq_id < (llama_seq_id) suffix_v5.size() && suffix_v5[seq_id]) {
+@@ -1917,7 +1966,11 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         }
+     }
+ 
+-    void invalidate(llama_seq_id /*seq_id*/) override {
++    void invalidate(llama_seq_id seq_id) override {
++        if (seq_id >= 0 && seq_id < (llama_seq_id) cached_lattices.size()) {
++            cached_lattices[seq_id].valid = false;
++            cached_lattices[seq_id].reuse_streak = 0;
++        }
+         if (hidraft) {
+             llama_hidraft_reset(hidraft);
+             llama_hidraft_set_decode(hidraft, false);
+@@ -1965,6 +2018,24 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) suffix_v5.size() && suffix_v5[seq_id]) {
+             suffix_v5[seq_id]->on_accept(n_accepted, bonus);
+         }
++        if (!is_other && spec_recycle_enabled() && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
++            llama_token p2 = last_prev2[seq_id];
++            llama_token p1 = last_prev1[seq_id];
++            const auto & drafted = last_draft_tokens[seq_id];
++            const size_t n_acc = std::min<size_t>((size_t) n_accepted, drafted.size());
++            for (size_t i = 0; i < n_acc; ++i) {
++                recycler.observe_step(p2, p1, drafted[i]);
++                p2 = p1;
++                p1 = drafted[i];
++            }
++            if (bonus != LLAMA_TOKEN_NULL) {
++                recycler.observe_step(p2, p1, bonus);
++                p2 = p1;
++                p1 = bonus;
++            }
++            last_prev2[seq_id] = p2;
++            last_prev1[seq_id] = p1;
++        }
+         if (hidraft && !is_other) {
+             llama_hidraft_accept(hidraft, seq_id, (int32_t) n_accepted);
+         }
+@@ -2037,10 +2108,106 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 if (dp.result_tree) {
+                     dp.result_tree->clear();
+                 }
++                last_draft_tokens[seq_id] = out;
++                if (dp.prompt && !dp.prompt->empty()) {
++                    const size_t pn = dp.prompt->size();
++                    last_prev2[seq_id] = dp.prompt->back() == dp.id_last
++                        ? (pn >= 2 ? (*dp.prompt)[pn - 2] : LLAMA_TOKEN_NULL)
++                        : dp.prompt->back();
++                }
++                last_prev1[seq_id] = dp.id_last;
++                cached_lattices[seq_id].valid = false;
+                 suffix_hit[seq_id] = 1;
+             }
+         }
+ 
++        // Online Token Recycler fallback for suffix_only / model-disabled slots
++        // (B = 5..32, e.g. canonical -np 8 N=8 where SuffixDrafterV5 misses on
++        // most non-copy steps): fills k = 1..3 tokens in < 1 us CPU with 0 ms GPU tax.
++        if (spec_recycle_enabled()) {
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                auto & dp = dparams[seq_id];
++                if (!dp.drafting || suffix_hit[seq_id] || dp.n_max <= 0 || dp.prompt == nullptr) {
++                    continue;
++                }
++                if (!(dp.suffix_only || !dp.allow_model)) {
++                    continue;
++                }
++                std::vector<llama_token> out;
++                if (!recycler.draft_chain(*dp.prompt, dp.id_last, dp.n_max, out)) {
++                    continue;
++                }
++                *dp.result = out;
++                if (dp.result_q) {
++                    dp.result_q->clear();
++                }
++                if (dp.result_tree) {
++                    dp.result_tree->clear();
++                }
++                last_draft_tokens[seq_id] = out;
++                const size_t pn = dp.prompt->size();
++                last_prev2[seq_id] = pn >= 1 ? (dp.prompt->back() == dp.id_last ? (pn >= 2 ? (*dp.prompt)[pn - 2] : LLAMA_TOKEN_NULL) : dp.prompt->back()) : LLAMA_TOKEN_NULL;
++                last_prev1[seq_id] = dp.id_last;
++                suffix_hit[seq_id] = 1;
++            }
++        }
++
++        // PEARL-style high-confidence DFlash-2 lattice remainder reuse (B == 1 tree):
++        // if the previous 15-row lattice still has >= 8 rows remaining after the
++        // accepted advance and the anchor matches with high transitional probability,
++        // build the next tree directly from the shifted lattice in < 15 us CPU,
++        // skipping a full 2.93 ms GPU draft pass (at most 1 consecutive skip).
++        if (env_flag_default_on("GLIMMER_SPEC_LATTICE_REUSE")) {
++            int32_t n_need_gpu = 0;
++            llama_seq_id solo_seq = -1;
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                const auto & dp = dparams[seq_id];
++                if (dp.drafting && !suffix_hit[seq_id] && !dp.suffix_only && dp.allow_model) {
++                    ++n_need_gpu;
++                    solo_seq = seq_id;
++                }
++            }
++            if (n_need_gpu == 1 && solo_seq >= 0 && active_seqs <= 1) {
++                auto & dp = dparams[solo_seq];
++                auto & cl = cached_lattices[solo_seq];
++                const int64_t adv = cl.valid ? ((int64_t) dp.pos0 - (int64_t) cl.pos0) : -1;
++                if (cl.valid && dp.result_tree && dp.prompt && cl.reuse_streak < 1 &&
++                    adv >= 1 && adv <= 7 && cl.n_rows - (int32_t) adv >= 8 && selector_top_k > 0) {
++                    const float min_p = env_float("GLIMMER_SPEC_LATTICE_REUSE_MIN_P", 0.88f);
++                    const float temp = (dp.result_q && dp.temp > 0.0f) ? dp.temp : 1.0f;
++                    const float * row_prev = cl.data.data() + (size_t) (adv - 1) * (size_t) n_embd_dec;
++                    int32_t k_match = -1;
++                    for (int32_t k = 0; k < selector_top_k; ++k) {
++                        if ((llama_token) row_prev[k] == dp.id_last) {
++                            k_match = k;
++                            break;
++                        }
++                    }
++                    if (k_match >= 0) {
++                        const float * row_next = cl.data.data() + (size_t) adv * (size_t) n_embd_dec;
++                        const float * sc = row_next + selector_top_k + (size_t) k_match * (size_t) selector_top_k;
++                        float mx = sc[0];
++                        for (int32_t k = 1; k < selector_top_k; ++k) {
++                            mx = std::max(mx, sc[k]);
++                        }
++                        float z = 0.0f;
++                        for (int32_t k = 0; k < selector_top_k; ++k) {
++                            z += std::exp((sc[k] - mx) / temp);
++                        }
++                        if (z > 0.0f && (1.0f / z) >= min_p) {
++                            if (ggml_loopopt() & 64) {
++                                tree_builders[solo_seq].set_history(*dp.prompt, dp.id_last);
++                            }
++                            draft_tree(dp, row_next, cl.n_rows - (int32_t) adv, solo_seq, k_match);
++                            cl.reuse_streak++;
++                            cl.valid = false; // next step runs fresh GPU DFlash-2
++                            suffix_hit[solo_seq] = 1;
++                        }
++                    }
++                }
++            }
++        }
++
+         // build one batch holding every drafting sequence's noise block into a single decode
+         // record where each block starts and its size
+         std::vector<int32_t> i_block_beg(n_seq, -1);
+@@ -2153,8 +2320,19 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+             }
+ 
+             if (dp.result_tree) {
++                // cache the 15-row lattice for potential high-confidence remainder reuse on the next B=1 step
++                const int32_t lat_rows = n_block_tokens - 1;
++                const float * lat_ptr  = lattice + (size_t) (beg + 1) * n_embd_dec;
++                if (lat_rows > 0 && env_flag_default_on("GLIMMER_SPEC_LATTICE_REUSE")) {
++                    auto & cl = cached_lattices[seq_id];
++                    cl.data.assign(lat_ptr, lat_ptr + (size_t) lat_rows * (size_t) n_embd_dec);
++                    cl.n_rows       = lat_rows;
++                    cl.pos0         = dp.pos0;
++                    cl.reuse_streak = 0;
++                    cl.valid        = true;
++                }
+                 // full trained lattice rows (block_size - 1); depth is limited by dp.n_max in draft_tree()
+-                draft_tree(dp, lattice + (size_t) (beg + 1) * n_embd_dec, n_block_tokens - 1, seq_id);
++                draft_tree(dp, lat_ptr, lat_rows, seq_id, 0);
+                 continue;
+             }
+ 
+@@ -2220,19 +2398,45 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         }
+     }
+ 
+-    void draft_tree(common_speculative_draft_params & dp, const float * lattice, int32_t n_rows, llama_seq_id seq_id) {
++    void draft_tree(common_speculative_draft_params & dp, const float * lattice, int32_t n_rows, llama_seq_id seq_id, int32_t root_pred = 0) {
+         auto opt = tree_opt;
+         opt.depth_max = dp.n_max;
+         opt.draw      = dp.result_q != nullptr; // greedy targets are only matched
+         opt.temp      = opt.draw ? dp.temp : 1.0f;
+         opt.entropy   = dp.entropy;
++        opt.root_pred = root_pred;
++        opt.recycler  = spec_recycle_enabled() ? &recycler : nullptr;
+         opt.ze        = spec_ze_enabled() && dp.result_q != nullptr && dp.temp > 0.0f;
+         opt.ze_seed   = dp.seed;
+         opt.ze_abs_pos = (int64_t) dp.pos0 + 1;
+-        opt.ze_beta   = 0.25f;
++        const bool ze_cal = env_flag_default_on("GLIMMER_ZE_CALIBRATED");
++        opt.ze_beta   = std::max(0.01f, env_float("GLIMMER_ZE_BETA", ze_cal ? 0.35f : 0.25f));
+         if (opt.ze) {
+-            opt.fitted = false;
+-            opt.draw   = true;
++            opt.fitted = ze_cal ? tree_opt.fitted : false;
++            opt.draw   = !ze_cal;
++        }
++        // Bastion (arXiv:2605.29727) context-adaptive tree budget:
++        // - At short context (< 7680, below W16 n_batches=120), lift 16 -> 32 adaptive
++        //   when server-context already reserved >= 31 draft slots (stays in single-wave u4<3>).
++        // - At ultra-long context (>= 131072), steepen grow thresholds so low-probability
++        //   outer branches stop early when global KV bandwidth dominates step time.
++        if (env_flag_default_on("GLIMMER_SPEC_ADAPTIVE_CTX")) {
++            if (opt.n_nodes == 16 && dp.pos0 < 7680 && dp.n_max >= 31 &&
++                params.ctx_tgt != nullptr && dp.pos0 + 32 < (llama_pos) llama_n_ctx_seq(params.ctx_tgt)) {
++                opt.n_nodes = 32;
++                if (opt.grow[0] <= 0.0f && opt.grow[1] <= 0.0f && opt.grow[2] <= 0.0f) {
++                    opt.grow[0] = 0.01f;
++                    opt.grow[1] = 0.50f;
++                    opt.grow[2] = 0.80f;
++                }
++            } else if (dp.pos0 >= 131072) {
++                const float scale = 1.0f + std::min(2.0f, (float) (dp.pos0 - 131072) / 262144.0f);
++                for (int g = 0; g < 3; ++g) {
++                    if (opt.grow[g] > 0.0f) {
++                        opt.grow[g] = std::min(0.95f, opt.grow[g] * scale);
++                    }
++                }
++            }
+         }
+ 
+         auto & rng     = dflash2_rng[seq_id];
+@@ -2258,9 +2462,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 return res;
+             });
+ 
++        last_draft_tokens[seq_id].clear();
+         for (size_t i = 1; i < dp.result_tree->nodes.size(); ++i) {
+             dp.result->push_back(dp.result_tree->nodes[i].id);
+         }
++        if (dp.prompt && !dp.prompt->empty()) {
++            const size_t pn = dp.prompt->size();
++            last_prev2[seq_id] = dp.prompt->back() == dp.id_last
++                ? (pn >= 2 ? (*dp.prompt)[pn - 2] : LLAMA_TOKEN_NULL)
++                : dp.prompt->back();
++        }
++        last_prev1[seq_id] = dp.id_last;
+     }
+ };
+ 
+diff --git a/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu b/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
+index 5bb8b3a..6a53e6a 100644
+--- a/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
++++ b/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
+@@ -1245,10 +1245,8 @@ static bool glimmer_lt_gemm_i8(ggml_backend_cuda_context & ctx,
+                                const int N, const int M, const int K,
+                                const int8_t * W_i8, const int8_t * X_i8, int32_t * C_i32,
+                                void * ws, const size_t ws_bytes, const cudaStream_t stream) {
+-    static const bool use_lt = [] {
+-        const char * e = getenv("GLIMMER_W8A8_LT");
+-        return e != nullptr && e[0] && atoi(e) != 0;
+-    }();
++    const char * e_lt = getenv("GLIMMER_W8A8_LT");
++    const bool use_lt = e_lt == nullptr || !e_lt[0] || atoi(e_lt) != 0;
+     if (!use_lt) {
+         return false;
+     }
+@@ -1372,12 +1370,16 @@ static size_t glimmer_align256(const size_t v) {
+     return (v + 255) & ~((size_t) 255);
+ }
+ 
++static thread_local void * s_w8a8_scratch = nullptr;
++static thread_local size_t s_w8a8_scratch_bytes = 0;
++static thread_local int    s_w8a8_scratch_device = -1;
++
+ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+                               ggml_cuda_u4_plan & plan,
+                               const ggml_cuda_u4_source * source) {
+     // Read the knobs on every call: callers (and the unit test) toggle
+     // them between runs in one process.
+-    const int min_m = glimmer_prefill_w8a8_env_i32("GLIMMER_PREFILL_W8A8_MIN_M", 768);
++    const int min_m = glimmer_prefill_w8a8_env_i32("GLIMMER_PREFILL_W8A8_MIN_M", 128);
+     if (min_m <= 0) {
+         return false; // 0 disables the path
+     }
+@@ -1407,6 +1409,14 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+     const int K = (int) x->ne[0];
+     const int M = (int) x->ne[1];
+     if (M < min_m) {
++        if (s_w8a8_scratch != nullptr && s_w8a8_scratch_device == ctx.device &&
++                glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_TRIM_ON_DECODE", 1) != 0) {
++            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++            CUDA_CHECK(cudaFree(s_w8a8_scratch));
++            s_w8a8_scratch = nullptr;
++            s_w8a8_scratch_bytes = 0;
++            s_w8a8_scratch_device = -1;
++        }
+         return false;
+     }
+     const int nu = K / 256;
+@@ -1454,10 +1464,7 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+                 }
+             }
+         }
+-        static const bool allow_multi = [] {
+-            const char * e = getenv("GLIMMER_W8A8_FUSE_MULTI");
+-            return e != nullptr && e[0] && atoi(e) != 0;
+-        }();
++        const bool allow_multi = glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_FUSE_MULTI", 1) != 0;
+         if (allow_multi && plan.mats.n > 1 && sum_N <= 16384) {
+             N_work = sum_N;
+             fuse_multi = true;
+@@ -1491,12 +1498,19 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+                    glimmer_align256(x_down_bytes) +
+                    glimmer_align256(w_scale_bytes) + glimmer_align256(x_scale_bytes) +
+                    glimmer_align256(x_down_scale_bytes) + lt_ws_bytes;
++    const int max_m_slice = glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_MAX_M_SLICE", 1024);
+     size_t c_cap = std::min<size_t>((size_t) 256 * 1024 * 1024,
+                                     budget > fixed ? budget - fixed : 0);
+-    int tile_M = (int) std::min<size_t>(c_cap / ((size_t) N_work * sizeof(int32_t)), (size_t) M);
++    const size_t c_n_max = std::max<size_t>((size_t) N_work, fuse_down ? (size_t) down_N : 0);
++    int tile_M = (int) std::min<size_t>(c_cap / (c_n_max * sizeof(int32_t)), (size_t) M);
++    if (max_m_slice > 0) {
++        tile_M = std::min(tile_M, max_m_slice);
++    }
+     tile_M = (tile_M / 128) * 128;
+-    // Fused SwiGLU+down requires tile_M == M so W_i8 can be reused for down_proj after gate+up.
+-    if (fuse_down && tile_M < M) {
++    // Sub-tiling C_i32 (tile_M < M) keeps fuse_down=true because X_down_i8 holds all M
++    // tokens (M * N_part bytes) while W_i8 is dequantized once per split before the t0 loop.
++    // Only disable fuse_down if even a 128-token C_i32 tile does not fit within budget.
++    if (fuse_down && tile_M < 128) {
+         fuse_down = false;
+         fixed = glimmer_align256((size_t) N_work * K) + glimmer_align256(x_bytes) +
+                 glimmer_align256((size_t) N_work * sizeof(float)) + glimmer_align256(x_scale_bytes) +
+@@ -1504,27 +1518,28 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+         c_cap = std::min<size_t>((size_t) 256 * 1024 * 1024,
+                                  budget > fixed ? budget - fixed : 0);
+         tile_M = (int) std::min<size_t>(c_cap / ((size_t) N_work * sizeof(int32_t)), (size_t) M);
++        if (max_m_slice > 0) {
++            tile_M = std::min(tile_M, max_m_slice);
++        }
+         tile_M = (tile_M / 128) * 128;
+     }
+-    if (tile_M < 128 || fixed + (size_t) tile_M * N_work * sizeof(int32_t) > budget) {
+-        return false; // clean fallback to the legacy lossless S8 path
+-    }
+     const size_t c_bytes = std::max<size_t>((size_t) tile_M * N_work * sizeof(int32_t),
+                                             fuse_down ? (size_t) tile_M * down_N * sizeof(int32_t) : 0);
++    if (tile_M < 128 || fixed + c_bytes > budget) {
++        return false; // clean fallback to the legacy lossless S8 path
++    }
+     const size_t total = fixed + glimmer_align256(c_bytes) + 256;
+ 
+     // Persistent scratch per process/device.  The scratch must not live in
+     // ctx.pool(): a pooled block stays cached after the call, so repeated
+     // cudaMemGetInfo checks see the free VRAM already reduced and reject
+-    // every call after the first.  Grown only when a plan needs more room.
+-    static thread_local void * s_scratch = nullptr;
+-    static thread_local size_t s_scratch_bytes = 0;
+-    static thread_local int    s_scratch_device = -1;
+-    if (s_scratch_device != ctx.device || s_scratch_bytes < total) {
+-        if (s_scratch != nullptr) {
+-            CUDA_CHECK(cudaFree(s_scratch));
+-            s_scratch = nullptr;
+-            s_scratch_bytes = 0;
++    // every call after the first.  Grown only when a plan needs more room,
++    // and freed on decode entry (M < min_m) when GLIMMER_W8A8_TRIM_ON_DECODE=1.
++    if (s_w8a8_scratch_device != ctx.device || s_w8a8_scratch_bytes < total) {
++        if (s_w8a8_scratch != nullptr) {
++            CUDA_CHECK(cudaFree(s_w8a8_scratch));
++            s_w8a8_scratch = nullptr;
++            s_w8a8_scratch_bytes = 0;
+         }
+         size_t free_b = 0, total_dev_b = 0;
+         if (cudaMemGetInfo(&free_b, &total_dev_b) == cudaSuccess) {
+@@ -1534,15 +1549,15 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+                 return false;
+             }
+         }
+-        if (cudaMalloc(&s_scratch, total) != cudaSuccess) {
++        if (cudaMalloc(&s_w8a8_scratch, total) != cudaSuccess) {
+             cudaGetLastError();
+-            s_scratch = nullptr;
++            s_w8a8_scratch = nullptr;
+             return false;
+         }
+-        s_scratch_bytes = total;
+-        s_scratch_device = ctx.device;
++        s_w8a8_scratch_bytes = total;
++        s_w8a8_scratch_device = ctx.device;
+     }
+-    char * raw = (char *) s_scratch;
++    char * raw = (char *) s_w8a8_scratch;
+     if (raw == nullptr) {
+         return false;
+     }
+@@ -1598,17 +1613,24 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+             glimmer_launch_dequant(plan.mats.w[1], tiles_full, nu, K, W_i8, w_row_scale, N_part, N_part, stream, tile_off);
+ 
+             if (fuse_down) {
+-                run_gemm(Ntot_part, M, 0);
+-                glimmer_launch_swiglu_i8(C_i32, w_row_scale, w_row_scale + N_part, x_tok_scale,
+-                                         X_down_i8, x_down_scale, N_part, Ntot_part, swiglu_nu_part, M, 0, stream);
++                for (int t0 = 0; t0 < M; t0 += tile_M) {
++                    const int tl = std::min(tile_M, M - t0);
++                    run_gemm(Ntot_part, tl, t0);
++                    glimmer_launch_swiglu_i8(C_i32, w_row_scale, w_row_scale + N_part, x_tok_scale,
++                                             X_down_i8 + (int64_t) t0 * N_part, x_down_scale + t0,
++                                             N_part, Ntot_part, swiglu_nu_part, tl, t0, stream);
++                }
+                 glimmer_launch_dequant(plan.down_w, plan.down_tiles, nu_down_total, N_part,
+                                        W_i8, w_row_scale, 0, down_N, stream, 0,
+                                        sp * swiglu_nu_part, swiglu_nu_part);
+-                run_gemm_custom(down_N, M, N_part, X_down_i8);
+-                const dim3 egrid((unsigned) ((down_N / 4 + 255) / 256), (unsigned) M);
+-                epilogue_i32_to_f32_scaled_kernel<<<egrid, 256, 0, stream>>>(
+-                    C_i32, w_row_scale, x_down_scale, plan.down_dst, down_N, 0, sp > 0);
+-                CUDA_CHECK(cudaGetLastError());
++                for (int t0 = 0; t0 < M; t0 += tile_M) {
++                    const int tl = std::min(tile_M, M - t0);
++                    run_gemm_custom(down_N, tl, N_part, X_down_i8 + (int64_t) t0 * N_part);
++                    const dim3 egrid((unsigned) ((down_N / 4 + 255) / 256), (unsigned) tl);
++                    epilogue_i32_to_f32_scaled_kernel<<<egrid, 256, 0, stream>>>(
++                        C_i32, w_row_scale, x_down_scale, plan.down_dst, down_N, t0, sp > 0);
++                    CUDA_CHECK(cudaGetLastError());
++                }
+             } else {
+                 for (int t0 = 0; t0 < M; t0 += tile_M) {
+                     const int tl = std::min(tile_M, M - t0);
+diff --git a/ggml/src/ggml-cuda/smallops-fattn.cuh b/ggml/src/ggml-cuda/smallops-fattn.cuh
+index e607158..8c485f3 100644
+--- a/ggml/src/ggml-cuda/smallops-fattn.cuh
++++ b/ggml/src/ggml-cuda/smallops-fattn.cuh
+@@ -337,6 +337,59 @@ static __device__ __forceinline__ void so_unpack_rows(const char * raw_K, const
+     }
+ }
+ 
++// Split K-only and V-only Q4_1 unpack helpers for SpargeAttn lazy V-fetch (W=4/8).
++template <int W>
++static __device__ __forceinline__ void so_unpack_k_q4(const char * raw_K, so_tile_t<true> & tile) {
++    constexpr int n = SO_NB/(8*W);
++    const int j = threadIdx.x & 3, row0 = threadIdx.x >> 2;
++#pragma unroll
++    for (int r = 0; r < n; ++r) {
++        const int row = row0 + r*8*W;
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            const char * blk = raw_K + row*SO_RAW_Q4_1 + 20*b;
++            const uint32_t qs = *(const uint32_t *) (blk + 4 + 4*j);
++            *(uint32_t *) (tile.K + row*SO_STRIDE_K + 32*b +      4*j) =  qs       & 0x0F0F0F0Fu;
++            *(uint32_t *) (tile.K + row*SO_STRIDE_K + 32*b + 16 + 4*j) = (qs >> 4) & 0x0F0F0F0Fu;
++            if (j == 0) {
++                const half2 dm = *(const half2 *) blk;
++                tile.d[b][row] = __half2float(__low2half(dm));
++                tile.m[b][row] = __half2float(__high2half(dm));
++            }
++        }
++    }
++}
++
++template <int W>
++static __device__ __forceinline__ void so_unpack_v_q4(const char * raw_V, so_tile_t<true> & tile) {
++    constexpr int n = SO_NB/(8*W);
++    const int j = threadIdx.x & 3, row0 = threadIdx.x >> 2;
++    const half2 c1024 = __float2half2_rn(1024.0f);
++#pragma unroll
++    for (int r = 0; r < n; ++r) {
++        const int row = row0 + r*8*W;
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            const char * blk = raw_V + row*SO_RAW_Q4_1 + 20*b;
++            const half2 dm = *(const half2 *) blk;
++            const half2 d2 = __low2half2(dm), m2 = __high2half2(dm);
++            const uint32_t qs = *(const uint32_t *) (blk + 4 + 4*j);
++            const uint32_t qlo = qs & 0x0F0F0F0Fu;
++            const uint32_t qhi = (qs >> 4) & 0x0F0F0F0Fu;
++            const uint32_t x0 = __byte_perm(qlo, 0x64646464u, 0x7170);
++            const uint32_t x1 = __byte_perm(qlo, 0x64646464u, 0x7372);
++            const uint32_t x2 = __byte_perm(qhi, 0x64646464u, 0x7170);
++            const uint32_t x3 = __byte_perm(qhi, 0x64646464u, 0x7372);
++            const half2 h0 = __hfma2(__hsub2(*(const half2 *) &x0, c1024), d2, m2);
++            const half2 h1 = __hfma2(__hsub2(*(const half2 *) &x1, c1024), d2, m2);
++            const half2 h2 = __hfma2(__hsub2(*(const half2 *) &x2, c1024), d2, m2);
++            const half2 h3 = __hfma2(__hsub2(*(const half2 *) &x3, c1024), d2, m2);
++            *(uint2 *) (tile.V + row*SO_STRIDE_V + 32*b +      4*j) = make_uint2(*(const uint32_t *) &h0, *(const uint32_t *) &h1);
++            *(uint2 *) (tile.V + row*SO_STRIDE_V + 32*b + 16 + 4*j) = make_uint2(*(const uint32_t *) &h2, *(const uint32_t *) &h3);
++        }
++    }
++}
++
+ // MASKFREE reads packed (seq_id << 23) | pos entries in kv_pos / q_pos (I32,
+ // -1 for empty or unpackable cells) instead of the F16 mask. Unpack with
+ // seq = p >> 23, pos = p & 0x7FFFFF (valid for seq_id < 256, pos < 1 << 23;
+@@ -820,6 +873,230 @@ static __global__ void smallops_attn_q8blk_maskfree(
+     so_attn_impl<W, KQ4, VQ4, true, true, CASCADE, TREE>(Q, K, V, nullptr, 0, parts, meta, n_rows, n_batches, scale, kv_pos, q_pos, n_swa, skip_empty, kv_slots);
+ }
+ 
++// SpargeAttn (arXiv:2502.18137) lossless lazy V-fetch + sink-first reverse scan for global q4_1 attention (W=4/8).
++// Visits k_beg first (attention sink on chunk 0), then scans k_end-1 down to k_beg+1 (recent context first),
++// fetching and unpacking V only when any active head-group in the block has tile_max >= vmax - 24.0 (log2 units, 2^-24 < FP16 ULP).
++template <int W>
++__launch_bounds__(32*W, 8/W)
++static __global__ void smallops_attn_q8blk_maskfree_sparge(
++        const so_query * Q, const char * K, const char * V, const int32_t * kv_pos, const int32_t * q_pos, const int n_swa,
++        float * parts, float2 * meta, const int n_rows, const int n_batches, const float scale, const int skip_empty) {
++    const int lane = threadIdx.x & 31;
++    const int head = blockIdx.z;
++    const int row  = (gridDim.y - 1 - blockIdx.y)*W + (threadIdx.x >> 5);
++    const bool active = row < n_rows;
++
++    const int32_t qp = q_pos[active ? row : 0];
++    const int32_t q_s = qp >> 23;
++    const int32_t q_p = qp & 0x7FFFFF;
++
++    __shared__ __align__(16) char raw_K[SO_NB*SO_RAW_Q4_1];
++    __shared__ __align__(16) char raw_V[SO_NB*SO_RAW_Q4_1];
++    __shared__ so_tile_t<true> tile;
++
++    const int k_beg  = (int64_t) n_batches* blockIdx.x     /gridDim.x;
++    const int k_end  = (int64_t) n_batches*(blockIdx.x + 1)/gridDim.x;
++    const int n_span = k_end - k_beg;
++
++    K += SO_RAW_Q4_1*head;
++    V += SO_RAW_Q4_1*head;
++
++    auto sparge_kb = [&](const int idx) -> int {
++        return idx == 0 ? k_beg : (k_end - idx);
++    };
++
++    int idx = 0;
++    if (skip_empty) {
++        while (idx < n_span && !so_block_keeps<false>(kv_pos, sparge_kb(idx), lane, active, q_s, q_p, n_swa, nullptr)) {
++            idx++;
++        }
++    }
++    if (idx < n_span) {
++        so_fetch_q4_1<W>(K + (int64_t) sparge_kb(idx)*SO_NB*SO_ROW_Q4_1, raw_K);
++    }
++
++    uint32_t q_s8[4][4];
++    float    qs[4][2];
++    float    q_qsum[4][2];
++    {
++        const so_query & Qr = Q[(active ? row : 0)*2 + head];
++#pragma unroll
++        for (int b = 0; b < 4; ++b) {
++            *(uint4 *) q_s8[b] = Qr.q[0][b][lane];
++        }
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++#pragma unroll
++            for (int b = 0; b < 4; ++b) {
++                qs[b][i]     = scale*SO_LOG2E*Qr.qs[b][lane/4 + 8*i];
++                q_qsum[b][i] = Qr.qsum[b][lane/4 + 8*i];
++            }
++        }
++    }
++
++    float acc[SO_D/8][4] = {};
++    float vmax[2] = { -INFINITY, -INFINITY };
++    float vsum[2] = { 0.0f, 0.0f };
++
++    while (idx < n_span) {
++        const int kb = sparge_kb(idx);
++        cp_async_wait_all();
++        __syncthreads();
++        so_unpack_k_q4<W>(raw_K, tile);
++
++        int next_idx = idx + 1;
++        if (skip_empty) {
++            if (next_idx < n_span) {
++                bool any = so_block_keeps<false>(kv_pos, sparge_kb(next_idx), lane, active, q_s, q_p, n_swa, nullptr);
++                while (!any && next_idx + 1 < n_span) {
++                    next_idx++;
++                    any = so_block_keeps<false>(kv_pos, sparge_kb(next_idx), lane, active, q_s, q_p, n_swa, nullptr);
++                }
++                if (!any) {
++                    next_idx = n_span;
++                }
++            } else {
++                __syncthreads();
++                next_idx = n_span;
++            }
++        } else {
++            __syncthreads();
++        }
++        if (next_idx < n_span) {
++            so_fetch_q4_1<W>(K + (int64_t) sparge_kb(next_idx)*SO_NB*SO_ROW_Q4_1, raw_K);
++        }
++
++        float c[SO_NB/8][4] = {};
++        uint32_t keep_lo = 0, keep_hi = 0;
++        bool row_has_keys = false;
++        float tile_mx0 = -INFINITY, tile_mx1 = -INFINITY;
++        if (active) {
++            so_maskfree_bits<false>(kv_pos, kb, lane, q_s, q_p, n_swa, nullptr, keep_lo, keep_hi);
++            row_has_keys = !skip_empty || (keep_lo | keep_hi) != 0;
++            if (row_has_keys) {
++#pragma unroll
++                for (int b = 0; b < 4; ++b) {
++#pragma unroll
++                    for (int t0 = 0; t0 < SO_NB/8; t0 += 2) {
++                        int s[2][4] = {};
++                        uint32_t k[4];
++                        so_ldmatrix<false>(k, tile.K + (8*t0 + lane%8 + 8*(lane/16))*SO_STRIDE_K + 32*b + 16*((lane/8)%2));
++#pragma unroll
++                        for (int t = 0; t < 2; ++t) {
++                            so_mma_s8(s[t], q_s8[b], k + 2*t);
++                        }
++#pragma unroll
++                        for (int t = 0; t < 2; ++t) {
++                            const float2 d  = *(const float2 *) (tile.d[b] + 8*(t0 + t) + 2*(lane%4));
++                            const float2 mm = *(const float2 *) (tile.m[b] + 8*(t0 + t) + 2*(lane%4));
++#pragma unroll
++                            for (int e = 0; e < 4; ++e) {
++                                const float dx = (e%2 ? d.y : d.x);
++                                const float mx = (e%2 ? mm.y : mm.x);
++                                c[t0 + t][e] += (dx*(float) s[t][e] + mx*q_qsum[b][e/2])*qs[b][e/2];
++                            }
++                        }
++                    }
++                }
++#pragma unroll
++                for (int t = 0; t < SO_NB/8; ++t) {
++                    const int bit = 4*t + (lane & 3);
++                    const float m0 = (keep_lo >> bit) & 1u ? 0.0f : -INFINITY;
++                    const float m1 = (keep_hi >> bit) & 1u ? 0.0f : -INFINITY;
++                    c[t][0] += m0;
++                    c[t][1] += m1;
++                    c[t][2] += m0;
++                    c[t][3] += m1;
++                    tile_mx0 = fmaxf(tile_mx0, fmaxf(c[t][0], c[t][1]));
++                    tile_mx1 = fmaxf(tile_mx1, fmaxf(c[t][2], c[t][3]));
++                }
++                tile_mx0 = fmaxf(tile_mx0, __shfl_xor_sync(0xFFFFFFFF, tile_mx0, 1));
++                tile_mx0 = fmaxf(tile_mx0, __shfl_xor_sync(0xFFFFFFFF, tile_mx0, 2));
++                tile_mx1 = fmaxf(tile_mx1, __shfl_xor_sync(0xFFFFFFFF, tile_mx1, 1));
++                tile_mx1 = fmaxf(tile_mx1, __shfl_xor_sync(0xFFFFFFFF, tile_mx1, 2));
++            }
++        }
++
++        const bool need_v = row_has_keys &&
++            ((tile_mx0 > -INFINITY && !(vmax[0] > -INFINITY && tile_mx0 < vmax[0] - 24.0f)) ||
++             (tile_mx1 > -INFINITY && !(vmax[1] > -INFINITY && tile_mx1 < vmax[1] - 24.0f)));
++
++        if (__syncthreads_or(need_v)) {
++            so_fetch_q4_1<W>(V + (int64_t) kb*SO_NB*SO_ROW_Q4_1, raw_V);
++            cp_async_wait_all();
++            __syncthreads();
++            so_unpack_v_q4<W>(raw_V, tile);
++            __syncthreads();
++            if (row_has_keys) {
++                float mx[2] = { fmaxf(vmax[0], tile_mx0), fmaxf(vmax[1], tile_mx1) };
++#pragma unroll
++                for (int i = 0; i < 2; ++i) {
++                    const float s = vmax[i] > -INFINITY ? exp2f(vmax[i] - mx[i]) : 0.0f;
++                    vmax[i] = mx[i];
++                    mx[i]   = mx[i] > -INFINITY ? mx[i] - 4.0f : 0.0f;
++                    if (s != 1.0f) {
++                        vsum[i] *= s;
++#pragma unroll
++                        for (int n = 0; n < SO_D/8; ++n) {
++                            acc[n][2*i + 0] *= s;
++                            acc[n][2*i + 1] *= s;
++                        }
++                    }
++                }
++                uint32_t p[SO_NB/16][4];
++#pragma unroll
++                for (int t = 0; t < SO_NB/8; ++t) {
++#pragma unroll
++                    for (int i = 0; i < 2; ++i) {
++                        const float x = exp2f(c[t][2*i + 0] - mx[i]);
++                        const float y = exp2f(c[t][2*i + 1] - mx[i]);
++                        vsum[i] += x + y;
++                        p[t/2][2*(t%2) + i] = so_pack(x, y);
++                    }
++                }
++#pragma unroll
++                for (int n = 0; n < SO_D/8; n += 2) {
++                    uint32_t s[2][2] = {};
++#pragma unroll
++                    for (int k = 0; k < SO_NB/16; ++k) {
++                        uint32_t v[4];
++                        so_ldmatrix<true>(v, tile.V + (16*k + lane%16)*SO_STRIDE_V + 8*(n + lane/16));
++                        so_mma_f16(s[0], p[k], v);
++                        so_mma_f16(s[1], p[k], v + 2);
++                    }
++#pragma unroll
++                    for (int u = 0; u < 2; ++u) {
++#pragma unroll
++                        for (int i = 0; i < 2; ++i) {
++                            const float2 x = so_unpack(s[u][i]);
++                            acc[n + u][2*i + 0] += x.x;
++                            acc[n + u][2*i + 1] += x.y;
++                        }
++                    }
++                }
++            }
++        }
++        idx = next_idx;
++    }
++
++    if (!active) {
++        return;
++    }
++    const int64_t i0 = ((int64_t) blockIdx.x*n_rows + row)*2*SO_HEADS + head*SO_HEADS + lane/4;
++#pragma unroll
++    for (int i = 0; i < 2; ++i) {
++        const float sum = vsum[i] + __shfl_xor_sync(0xFFFFFFFF, vsum[i], 1);
++        const float all = sum     + __shfl_xor_sync(0xFFFFFFFF, sum,     2);
++        if (lane % 4 == 0) {
++            meta[i0 + 8*i] = make_float2(vmax[i], all);
++        }
++#pragma unroll
++        for (int n = 0; n < SO_D/8; ++n) {
++            *(float2 *) (parts + (i0 + 8*i)*SO_D + 8*n + 2*(lane%4)) = make_float2(acc[n][2*i], acc[n][2*i + 1]);
++        }
++    }
++}
++
+ static __device__ __forceinline__ void so_ldmatrix_x2(uint32_t * b, const void * p) {
+     const unsigned int ptr = ggml_cuda_cvta_generic_to_shared((void *) p);
+     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];" : "=r"(b[0]), "=r"(b[1]) : "r"(ptr));
+diff --git a/ggml/src/ggml-cuda/smallops.cu b/ggml/src/ggml-cuda/smallops.cu
+index 1c85e25..3036721 100644
+--- a/ggml/src/ggml-cuda/smallops.cu
++++ b/ggml/src/ggml-cuda/smallops.cu
+@@ -723,6 +723,11 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+         default: launch_qkv(std::true_type{}, std::true_type{},  std::true_type{});  break;
+     }
+ 
++    const bool sparge_pv = mask_free && !tree_mask_free && kv_slots_ptr == nullptr && q8blk &&
++            n_swa <= 0 && n_batches >= 256 && [] {
++                const char * e = getenv("GLIMMER_SPARGE_PV");
++                return e == nullptr || !e[0] || atoi(e) != 0;
++            }();
+     const ggml_cuda_kernel_launch_params params_a(dim3(n_chunks, n_groups, 2), dim3(32*attn_w, 1, 1), 0, stream);
+     const auto launch_attn = [&](auto kc, auto vc) {
+         constexpr bool KQ = decltype(kc)::value;
+@@ -821,6 +826,16 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+                         ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree<8, KQ, VQ, true>, params_a,
+                             query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
+                         parts.ptr, meta.ptr, n_rows, n_batches, scale, maskfree_skip ? 1 : 0, kv_slots_ptr);
++                    } else if constexpr (KQ && VQ) {
++                        if (sparge_pv) {
++                            ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree_sparge<8>, params_a,
++                                query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
++                                parts.ptr, meta.ptr, n_rows, n_batches, scale, maskfree_skip ? 1 : 0);
++                        } else {
++                            ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree<8, true, true, false>, params_a,
++                                query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
++                                parts.ptr, meta.ptr, n_rows, n_batches, scale, maskfree_skip ? 1 : 0, kv_slots_ptr);
++                        }
+                     } else {
+                         ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree<8, KQ, VQ, false>, params_a,
+                             query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
+@@ -851,6 +866,16 @@ static int so_fuse_attn(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgr
+                         ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree<SO_W, KQ, VQ, true>, params_a,
+                             query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
+                         parts.ptr, meta.ptr, n_rows, n_batches, scale, maskfree_skip ? 1 : 0, kv_slots_ptr);
++                    } else if constexpr (KQ && VQ) {
++                        if (sparge_pv) {
++                            ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree_sparge<SO_W>, params_a,
++                                query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
++                                parts.ptr, meta.ptr, n_rows, n_batches, scale, maskfree_skip ? 1 : 0);
++                        } else {
++                            ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree<SO_W, true, true, false>, params_a,
++                                query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
++                                parts.ptr, meta.ptr, n_rows, n_batches, scale, maskfree_skip ? 1 : 0, kv_slots_ptr);
++                        }
+                     } else {
+                         ggml_cuda_kernel_launch(smallops_attn_q8blk_maskfree<SO_W, KQ, VQ, false>, params_a,
+                             query.ptr, (const char *) K->data, (const char *) V->data, kv_pos_ptr, q_pos_ptr, n_swa,
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index c7d1685..047e5ba 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -71,6 +71,7 @@ LLAMA_API bool llama_hidraft_can_prepare(const struct llama_hidraft * h, int32_t
+ LLAMA_API bool llama_hidraft_prepare(struct llama_hidraft * h, int32_t seq_id, int64_t pos0, int32_t block_tokens, bool causal_block);
+ LLAMA_API void llama_hidraft_set_decode(struct llama_hidraft * h, bool active);
+ LLAMA_API int32_t llama_hidraft_planned_pages(const struct llama_hidraft * h, int32_t * out_pages, int32_t max_pages);
++LLAMA_API int64_t llama_hidraft_ring_tokens(const struct llama_context * ctx);
+ 
+ LLAMA_API quantize_state_impl * llama_quant_init(
+         const llama_model * model,
+diff --git a/src/llama-hidraft-state.h b/src/llama-hidraft-state.h
+index 1a508a5..2085bcf 100644
+--- a/src/llama-hidraft-state.h
++++ b/src/llama-hidraft-state.h
+@@ -68,6 +68,7 @@ struct llama_hidraft {
+ 
+     bool init(llama_context * ctx_tgt, llama_context * ctx_dft);
+     void reset();
++    bool is_tail_complete(int64_t n_tokens) const;
+     void begin(int32_t seq, int64_t prompt_tokens);
+     void note_capture(int32_t seq, int64_t min_pos, int64_t max_pos);
+     void accept(int32_t seq, int32_t n_accepted);
+@@ -77,4 +78,5 @@ struct llama_hidraft {
+     void pre_compute(llama_context * self, const llama_ubatch & ubatch);
+     void post_compute(llama_context * self, llm_graph_result * res, const llama_ubatch & ubatch);
+     void free_context_links();
++    static int64_t ring_tokens(const llama_context * ctx);
+ };
+diff --git a/src/llama-hidraft.cpp b/src/llama-hidraft.cpp
+index cb61060..16ddb67 100644
+--- a/src/llama-hidraft.cpp
++++ b/src/llama-hidraft.cpp
+@@ -199,17 +199,27 @@ void llama_hidraft::reset() {
+     if (dft) dft->hidraft_decode = false;
+ }
+ 
++bool llama_hidraft::is_tail_complete(int64_t n_tokens) const {
++    if (min_captured == 0) {
++        return true;
++    }
++    if (min_captured == INT64_MAX || page_cap <= 0 || n_tokens <= 0) {
++        return false;
++    }
++    const int64_t ring_tokens = (int64_t) std::max<int32_t>(1, page_cap - 1) * GGML_HIDRAFT_PAGE_TOKENS;
++    return n_tokens > ring_tokens && min_captured <= (n_tokens - ring_tokens);
++}
++
+ void llama_hidraft::begin(int32_t seq, int64_t prompt_tokens) {
+     if (!store) return;
+     if (seq_id != seq) {
+-        // a new sequence can only be complete if its prompt was captured from pos 0
++        // a new sequence is complete if its prompt was captured from pos 0 or covers the full host ring tail
+         seq_id = seq;
+-        complete = min_captured == 0;
+         far_staged = false;
+         last_scored_valid = -1;
+     }
+     valid_tokens = std::max<int64_t>(0, prompt_tokens);
+-    complete = (min_captured == 0);
++    complete = is_tail_complete(valid_tokens);
+     if (complete && p_commit_q && backend_tgt) {
+         p_commit_q(backend_tgt, store, valid_tokens);
+     }
+@@ -440,3 +450,15 @@ int32_t llama_hidraft_planned_pages(const struct llama_hidraft * h, int32_t * ou
+     }
+     return h->planned_count;
+ }
++
++int64_t llama_hidraft::ring_tokens(const llama_context * ctx) {
++    if (!ctx || !ctx->hidraft_state) {
++        return 0;
++    }
++    const llama_hidraft * h = ctx->hidraft_state;
++    return h->page_cap > 0 ? (int64_t) h->page_cap * GGML_HIDRAFT_PAGE_TOKENS : 0;
++}
++
++int64_t llama_hidraft_ring_tokens(const struct llama_context * ctx) {
++    return llama_hidraft::ring_tokens(ctx);
++}
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 331b5f2..9bd492a 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -1460,6 +1460,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+         buft_dev = ggml_backend_buft_get_device(buft);
+         if (t_meta->type == GGML_TYPE_Q4_K && op == GGML_OP_MUL_MAT && use_mmap && !no_alloc && !files.empty() && !scale_meta &&
+                 buft_dev && ggml_backend_dev_type(buft_dev) == GGML_BACKEND_DEVICE_TYPE_GPU && buft == ggml_backend_dev_buffer_type(buft_dev) && q4u_enabled()) {
++            n_q4k_matmul++;
+             ggml_tensor t_q4u = *t_meta;
+             t_q4u.type  = GGML_TYPE_Q4_U;
+             t_q4u.nb[0] = ggml_type_size(GGML_TYPE_Q4_U);
+@@ -1473,6 +1474,7 @@ struct ggml_tensor * llama_model_loader::create_tensor(
+                 }
+                 if (q4u_is_uniform((const uint8_t *) mapping->addr() + w.offs, ggml_nelements(t_meta)/256)) {
+                     *t_meta = t_q4u;
++                    n_q4u_repacked++;
+                 }
+             }
+         }
+@@ -2096,6 +2098,11 @@ bool llama_model_loader::load_all_data(
+ 
+     // check if this is the last call and do final cleanup
+     if (size_done >= size_data) {
++        if (n_q4k_matmul > 0) {
++            LLAMA_LOG_INFO("%s: Q4_U fast-path repacked %zu / %zu Q4_K matmul tensors%s\n",
++                    __func__, n_q4u_repacked, n_q4k_matmul,
++                    n_q4u_repacked == 0 ? " (non-uniform Q4_K; W8A8/Q4_U fast path inactive)" : "");
++        }
+         // unmap offloaded tensors and metadata
+         if (use_mmap) {
+             for (uint32_t idx = 0; idx < mappings.size(); idx++) {
+diff --git a/src/llama-model-loader.h b/src/llama-model-loader.h
+index 065520d..8687ac7 100644
+--- a/src/llama-model-loader.h
++++ b/src/llama-model-loader.h
+@@ -180,6 +180,8 @@ struct llama_model_loader {
+ 
+     // track tensors that had to be moved for debugging:
+     size_t n_tensors_moved = 0;
++    size_t n_q4k_matmul = 0;
++    size_t n_q4u_repacked = 0;
+     std::string first_tensor_moved_name;
+     std::string first_tensor_moved_type_name;
+     ggml_backend_buffer_type_t first_moved_from_buft = nullptr;
+diff --git a/tests/test-q4u-w8a8.cpp b/tests/test-q4u-w8a8.cpp
+index 1356efa..0312ad9 100644
+--- a/tests/test-q4u-w8a8.cpp
++++ b/tests/test-q4u-w8a8.cpp
+@@ -180,11 +180,11 @@ struct Config {
+ 
+ bool run_config(ggml_backend_t gpu, ggml_backend_t cpu, const Config & cfg, const int M,
+                 const bool use_w8a8, const int p2_mode, double & median_ms, Metrics & metrics, bool & ok) {
+-    set_env("GLIMMER_PREFILL_W8A8_MIN_M", use_w8a8 ? "512" : "0");
++    set_env("GLIMMER_PREFILL_W8A8_MIN_M", use_w8a8 ? "128" : "0");
+     // Read on every u4_run(), so this pins the path for this config only.
+     set_env("GLIMMER_U4_P2", p2_mode == 1 ? "1" : p2_mode == 2 ? "2" : "0");
+     const char * budget = ::getenv("Q4U_W8A8_TEST_BUDGET_MB");
+-    set_env("GLIMMER_PREFILL_W8A8_BUDGET_MB", budget ? budget : "240");
++    set_env("GLIMMER_PREFILL_W8A8_BUDGET_MB", budget ? budget : "512");
+ 
+     const int nu = cfg.K/256;
+     GGML_UNUSED(nu);
+@@ -308,6 +308,12 @@ int main(int argc, char ** argv) {
+         } else {
+             Ms = {64, 128, 256, 512, 1536, 2048};
+         }
++    } else if (argc > 1 && std::string(argv[1]) == "--v080") {
++        set_env("GLIMMER_W8A8_FUSE_MULTI", "1");
++        set_env("GLIMMER_W8A8_LT", "1");
++        set_env("GLIMMER_W8A8_MAX_M_SLICE", "1024");
++        set_env("GLIMMER_W8A8_TRIM_ON_DECODE", "1");
++        Ms = {128, 256, 512, 2048};
+     } else if (argc > 1 && std::string(argv[1]) == "quick") {
+         Ms = {768};
+     } else if (argc > 1) {
+diff --git a/tests/test-smallops.cpp b/tests/test-smallops.cpp
+index 516b8c5..516386c 100644
+--- a/tests/test-smallops.cpp
++++ b/tests/test-smallops.cpp
+@@ -854,8 +854,165 @@ static void run_bf16_parity(ggml_backend_t backend) {
+     }
+ }
+ 
++// SpargeAttn (GLIMMER_SPARGE_PV=1 vs 0) parity on long-context global q4_1 attention
++// (n_kv=32768, n_batches=512 >= 256) with a planted needle at cell 16387 and sink at cell 0.
++static int run_sparge_q4_1(ggml_backend_t backend) {
++#if defined(_WIN32)
++    auto set_env = [](const char * k, const char * v) { _putenv_s(k, v); };
++#else
++    auto set_env = [](const char * k, const char * v) { ::setenv(k, v, 1); };
++#endif
++    set_env("GGML_CUDA_DISABLE_GRAPHS", "1");
++    set_env("GLIMMER_S1_ATTN", "0");
++    set_env("GLIMMER_Q8_ATTN", "1");
++
++    const int n_kv = 32768;
++    const int needle_cell = 16387;
++    int failures = 0;
++
++    for (const int N : { 1, 8, 16 }) {
++        ggml_context_ptr ctx_in{ggml_init({ggml_tensor_overhead()*64, nullptr, true})};
++        ggml_context * ci = ctx_in.get();
++
++        auto * q  = ggml_new_tensor_3d(ci, GGML_TYPE_F32, 128, 32, N);
++        auto * k  = ggml_new_tensor_3d(ci, GGML_TYPE_F32, 128, 2, N);
++        auto * v  = ggml_new_tensor_3d(ci, GGML_TYPE_F32, 128, 2, N);
++        auto * g  = ggml_new_tensor_2d(ci, GGML_TYPE_F32, 4096, N);
++        auto * wq = ggml_new_tensor_1d(ci, GGML_TYPE_F32, 128);
++        auto * wk = ggml_new_tensor_1d(ci, GGML_TYPE_F32, 128);
++        auto * h64  = ggml_new_tensor_2d(ci, GGML_TYPE_F32, 64, 64);
++        auto * h128 = ggml_new_tensor_2d(ci, GGML_TYPE_F32, 128, 128);
++        auto * pos  = ggml_new_tensor_1d(ci, GGML_TYPE_I32, N);
++        auto * idx  = ggml_new_tensor_1d(ci, GGML_TYPE_I64, N);
++        auto * kv_pos = ggml_new_tensor_1d(ci, GGML_TYPE_I32, n_kv);
++        auto * q_pos  = ggml_new_tensor_1d(ci, GGML_TYPE_I32, N);
++        auto * ck = ggml_new_tensor_2d(ci, GGML_TYPE_Q4_1, 256, n_kv);
++        auto * cv = ggml_new_tensor_2d(ci, GGML_TYPE_Q4_1, 256, n_kv);
++        ggml_backend_buffer_ptr buf{ggml_backend_alloc_ctx_tensors(ci, backend)};
++
++        std::mt19937 rng(2026 + N);
++        std::normal_distribution<float> gauss(0.0f, 1.0f);
++        auto fill = [&](ggml_tensor * t, float scale, float shift = 0.0f) {
++            std::vector<float> d(ggml_nelements(t));
++            for (float & y : d) { y = gauss(rng)*scale + shift; }
++            ggml_backend_tensor_set(t, d.data(), 0, ggml_nbytes(t));
++            return d;
++        };
++        auto dq = fill(q, 2.0f);
++        fill(k, 1.0f);
++        fill(v, 1.0f);
++        fill(g, 1.0f);
++        fill(wq, 0.1f, 2.0f);
++        fill(wk, 0.0f, 1.0f);
++        for (ggml_tensor * h : { h64, h128 }) {
++            const int n = h->ne[0];
++            std::vector<float> d(n*n);
++            for (int i = 0; i < n*n; ++i) {
++                d[i] = (popcnt((i/n) & (i%n)) % 2 ? -1 : 1)/sqrtf((float) n);
++            }
++            ggml_backend_tensor_set(h, d.data(), 0, ggml_nbytes(h));
++        }
++
++        // Populate Q4_1 cache: low-magnitude background + strong sink at cell 0 + strong needle at needle_cell
++        std::vector<float> fk((size_t) 256*n_kv), fv((size_t) 256*n_kv);
++        for (size_t i = 0; i < fk.size(); ++i) {
++            fk[i] = gauss(rng)*0.25f;
++            fv[i] = gauss(rng)*0.5f;
++        }
++        // Sink (cell 0) and planted needle (needle_cell): high aligned magnitude so softmax peaks on them
++        for (int e = 0; e < 256; ++e) {
++            fk[(size_t) 0*256 + e] = (e & 1) ? 3.5f : -3.5f;
++            fv[(size_t) 0*256 + e] = 1.5f;
++            fk[(size_t) needle_cell*256 + e] = (e & 2) ? 4.0f : -4.0f;
++            fv[(size_t) needle_cell*256 + e] = -2.5f;
++        }
++        std::vector<uint8_t> dck(ggml_nbytes(ck)), dcv(ggml_nbytes(cv));
++        ggml_quantize_chunk(GGML_TYPE_Q4_1, fk.data(), dck.data(), 0, n_kv, 256, nullptr);
++        ggml_quantize_chunk(GGML_TYPE_Q4_1, fv.data(), dcv.data(), 0, n_kv, 256, nullptr);
++
++        std::vector<int32_t> dpos(N), dkv(n_kv), dqpos(N);
++        std::vector<int64_t> didx(N);
++        for (int j = 0; j < n_kv; ++j) { dkv[j] = j; }
++        for (int i = 0; i < N; ++i) {
++            dpos[i]  = n_kv - N + i;
++            didx[i]  = n_kv - N + i;
++            dqpos[i] = n_kv - N + i;
++        }
++        ggml_backend_tensor_set(pos, dpos.data(), 0, ggml_nbytes(pos));
++        ggml_backend_tensor_set(idx, didx.data(), 0, ggml_nbytes(idx));
++        ggml_backend_tensor_set(kv_pos, dkv.data(), 0, ggml_nbytes(kv_pos));
++        ggml_backend_tensor_set(q_pos, dqpos.data(), 0, ggml_nbytes(q_pos));
++
++        auto run_once = [&](const char * sparge_val) {
++            set_env("GLIMMER_SPARGE_PV", sparge_val);
++            ggml_backend_tensor_set(ck, dck.data(), 0, dck.size());
++            ggml_backend_tensor_set(cv, dcv.data(), 0, dcv.size());
++            ggml_context_ptr ctx{ggml_init({ggml_tensor_overhead()*64 + ggml_graph_overhead(), nullptr, true})};
++            ggml_context * c = ctx.get();
++            ggml_cgraph * gf = ggml_new_graph(c);
++            const auto had = [&](ggml_tensor * t, ggml_tensor * h) {
++                ggml_tensor * y = ggml_mul_mat(c, h, ggml_reshape_2d(c, t, h->ne[0], ggml_nelements(t)/h->ne[0]));
++                ggml_mul_mat_set_hint(y, GGML_HINT_SRC0_IS_HADAMARD);
++                return ggml_reshape_4d(c, y, t->ne[0], t->ne[1], t->ne[2], t->ne[3]);
++            };
++            const auto side = [&](ggml_tensor * t, ggml_tensor * w) {
++                t = ggml_mul(c, ggml_rms_norm(c, t, 1e-5f), w);
++                t = ggml_rope_ext(c, t, pos, nullptr, 128, 0, 131072, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
++                return had(t, h128);
++            };
++            ggml_tensor * q1 = side(q, wq);
++            ggml_tensor * k1 = side(k, wk);
++            ggml_tensor * v1 = had(v, h64);
++            ggml_build_forward_expand(gf, ggml_set_rows(c, ck, ggml_view_2d(c, k1, 256, N, k1->nb[2], 0), idx));
++            ggml_build_forward_expand(gf, ggml_set_rows(c, cv, ggml_view_2d(c, v1, 256, N, v1->nb[2], 0), idx));
++            const auto view = [&](ggml_tensor * t) {
++                return ggml_permute(c, ggml_view_4d(c, t, 128, 2, n_kv, 1, 80, 160, 160*n_kv, 0), 0, 2, 1, 3);
++            };
++            ggml_tensor * fa = ggml_flash_attn_ext(c, ggml_permute(c, q1, 0, 2, 1, 3), view(ck), view(cv), nullptr, 1/sqrtf(128.0f), 0, 0);
++            fa->src[4] = kv_pos;
++            fa->src[5] = q_pos;
++            fa->op_params[5] = 0; // n_swa = 0 (global attention)
++            fa->op_params[6] = 1; // n_seqs_unq = 1
++            ggml_tensor * out = ggml_mul(c, had(ggml_reshape_2d(c, fa, 4096, N), h64), ggml_sigmoid(c, g));
++            ggml_set_output(out);
++            ggml_build_forward_expand(gf, out);
++
++            ggml_backend_ptr cpu{ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr)};
++            ggml_backend_t backends[] = { backend, cpu.get() };
++            ggml_backend_sched_ptr sched{ggml_backend_sched_new(backends, nullptr, 2, 256, false, true)};
++            GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(), gf));
++            GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(), gf) == GGML_STATUS_SUCCESS);
++            std::vector<float> res(ggml_nelements(out));
++            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
++            return res;
++        };
++
++        const auto ref = run_once("0");
++        const auto got = run_once("1");
++        double err = 0.0, ref_ss = 0.0, max_abs = 0.0;
++        for (size_t i = 0; i < ref.size(); ++i) {
++            const double d = (double) got[i] - (double) ref[i];
++            err += d*d;
++            ref_ss += (double) ref[i]*(double) ref[i];
++            max_abs = std::max(max_abs, std::fabs(d));
++        }
++        const double rel_l2 = ref_ss > 0.0 ? std::sqrt(err/ref_ss) : 0.0;
++        const bool pass = rel_l2 < 1e-3 && max_abs < 1e-3;
++        printf("SPARGE-Q4_1 N=%2d n_kv=%d needle=%d rel_l2=%.3e max_abs=%.3e %s\n",
++               N, n_kv, needle_cell, rel_l2, max_abs, pass ? "PASS" : "FAIL");
++        if (!pass) { ++failures; }
++    }
++    return failures;
++}
++
+ int main(int argc, char ** argv) {
+     const auto arg = [&](int i, int def) { return argc > i ? atoi(argv[i]) : def; };
++    if (argc >= 2 && std::strcmp(argv[1], "--sparge-q4-1") == 0) {
++        ggml_backend_load_all();
++        ggml_backend_ptr backend{ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr)};
++        if (!backend) { printf("no GPU, skipped\n"); return 0; }
++        return run_sparge_q4_1(backend.get()) ? 1 : 0;
++    }
+     if (argc >= 2 && std::strcmp(argv[1], "--bf16-parity") == 0) {
+         ggml_backend_load_all();
+         ggml_backend_ptr backend{ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_GPU, nullptr)};
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index bb801ba..e192293 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5684,18 +5684,38 @@ private:
+             // KV replay bound.
+             const int32_t n_rs_seq = ctx_tgt != nullptr ? (int32_t) llama_n_rs_seq(ctx_tgt) : 0;
+             const int32_t dflash_prune_keep = all_swa_dft ? n_swa_dft - 1 + n_rs_seq + 64 : 0;
+-            // HiDraft needs the full prompt in the draft-side host page store: never prune
++            // HiDraft needs the full prompt in the draft-side host page store on B==1,
++            // up to its host ring capacity.  When GLIMMER_DFLASH_SMART_PRUNE=1 (default):
++            //   - on multi-slot (n_active_slots > 1), HiDraft resets anyway, so prune outside SWA window;
++            //   - on single-slot (n_active_slots == 1) with HiDraft active, prune only chunks beyond
++            //     HiDraft's host ring capacity (which would be evicted before decode begins).
+             const char * hidraft_env = getenv("GLIMMER_HIDRAFT");
+             const bool hidraft_disables_prune = hidraft_env == nullptr || !hidraft_env[0] ||
+                     std::strcmp(hidraft_env, "auto") == 0 || std::atoi(hidraft_env) != 0;
++            const char * smart_prune_env = getenv("GLIMMER_DFLASH_SMART_PRUNE");
++            const bool dflash_smart_prune = smart_prune_env == nullptr || !smart_prune_env[0] || std::atoi(smart_prune_env) != 0;
++            const int64_t hd_ring_tokens = (all_swa_dft && hidraft_disables_prune && ctx_dft != nullptr)
++                    ? llama_hidraft_ring_tokens(ctx_dft) : 0;
+             for (int32_t id_slot = 0; id_slot < (int32_t) slots.size(); ++id_slot) {
+                 if (!in_batch[id_slot] || !slot_can_use_draft_ctx(slots[id_slot])) {
+                     continue;
+                 }
+                 server_slot & slot = slots[id_slot];
+                 const bool is_prompt = slot.state == SLOT_STATE_PROCESSING_PROMPT || slot.state == SLOT_STATE_DONE_PROMPT;
+-                const bool prompt_pruned = is_prompt && dflash_prune_prefill && !hidraft_disables_prune && all_swa_dft && slot.task != nullptr &&
+-                        last_pos[id_slot] >= 0 && last_pos[id_slot] + dflash_prune_keep < slot.task->n_tokens() - 1;
++                bool prompt_pruned = false;
++                if (is_prompt && all_swa_dft && slot.task != nullptr && last_pos[id_slot] >= 0) {
++                    const int64_t n_prompt = (int64_t) slot.task->n_tokens();
++                    if (dflash_prune_prefill && !hidraft_disables_prune) {
++                        prompt_pruned = (int64_t) last_pos[id_slot] + dflash_prune_keep < n_prompt - 1;
++                    } else if (dflash_smart_prune) {
++                        if (n_active_slots > 1) {
++                            prompt_pruned = (int64_t) last_pos[id_slot] + dflash_prune_keep < n_prompt - 1;
++                        } else if (hidraft_disables_prune && hd_ring_tokens > 0) {
++                            const int64_t keep_hd = std::max<int64_t>(dflash_prune_keep, hd_ring_tokens + 64);
++                            prompt_pruned = (int64_t) last_pos[id_slot] + keep_hd < n_prompt - 1;
++                        }
++                    }
++                }
+                 if (prompt_pruned) {
+                     slot_spec_feed[id_slot] = -1;
+                     continue;

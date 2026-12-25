@@ -20,6 +20,7 @@ EXPECTED = {
     "patches/glimmer-v070-zero-fallback.patch": "f3f96b80758d7f0d1b69f67cf4bb677ca446018b6d951c082ca467d3e4c5d908",
     "patches/glimmer-v070-srpf-sched.patch": "ae1632c6cf2e71834906247c84a051a2b779e6b66357e1f28ff4e1114c9437a2",
     "patches/glimmer-v073-swa-donor-guard.patch": "acc27763b9c6775a07ac51d3d347f98c65eab4b01973be639a560035b5e94a67",
+    "patches/glimmer-v080-perf-pack.patch": "4d12a658797ea240694625d7f19eb9fdd57f0a9b384fdf619e21e0f8be1071a6",
 }
 EXPECTED_RELEASE = {
     "release": "v0.7.3",
@@ -68,7 +69,7 @@ class RepoTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("e922afc6eaafefa3aafe1ef5a806643171b46841", build)
         self.assertIn("f49fc1fd6fb450aa0e2bb1cfdf26530606913c2cd7f6228a3816d499f228ea89", build)
-        self.assertIn("glimmer-prefill-w8a8.cu:ee67ce8c9d70077e0032a1839572b1dfb1578e68b24b07ce34b7e0a2a448e451", build)
+        self.assertIn("glimmer-prefill-w8a8.cu:94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e", build)
         self.assertIn("hidraft.cu:22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8", build)
         start = (ROOT / "scripts/start.sh").read_text(encoding="utf-8")
         for mode in ("1m", "2m", "512k", "batch64", "batch128", "1m-q8k"):
@@ -162,10 +163,10 @@ class RepoTests(unittest.TestCase):
             self.assertEqual(details[name]["bytes"], len(data))
             self.assertEqual(hashlib.sha256(data).hexdigest(), sha)
             self.assertIn(sha, s)
-        self.assertIn("smallops.cu'             = '8ec42e881b937634655bb0a3d425fdf96b037a112ab052f718efc85d8681b1ae'", s)
-        self.assertIn("smallops-fattn.cuh'      = 'dee3f84edc39d33869156f52e44ccd3591124e4219f0a5504d7f2f9d05fc9e52'", s)
+        self.assertIn("smallops.cu'             = 'e8f8ceb7f0e74c258e1ebbc26d0e2d55619db3f091261b572bbcc2dfbe7d8886'", s)
+        self.assertIn("smallops-fattn.cuh'      = 'e70381b33188a2cb4551efa04f01d71975fb4b6b96a0c10b5553b4105d2fb6da'", s)
         self.assertIn("u4.cu'                   = 'bf5901ea81f9b63ad5b630e6b4235795afd465a7d7ae5cac5ba7df04430b5a1f'", s)
-        self.assertIn("glimmer-prefill-w8a8.cu' = 'ee67ce8c9d70077e0032a1839572b1dfb1578e68b24b07ce34b7e0a2a448e451'", s)
+        self.assertIn("glimmer-prefill-w8a8.cu' = '94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e'", s)
         self.assertIn("hidraft.cu'              = '22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8'", s)
         self.assertIn("cache-type-k-swa", s)
         self.assertIn("glimmer-v030-longctx.patch", s)
@@ -264,6 +265,22 @@ class RepoTests(unittest.TestCase):
                 self.assertEqual(line.rstrip("\n"), line.rstrip(),
                                  "trailing whitespace in added patch line")
 
+    def test_v080_perf_pack_patch_scope(self):
+        p = ROOT / "patches/glimmer-v080-perf-pack.patch"
+        data = p.read_bytes()
+        self.assertNotIn(b"\r", data)
+        patch = data.decode("utf-8")
+        for marker in ("common/spec-recycle.h", "GLIMMER_ZE_CALIBRATED", "GLIMMER_TREE_ECHO",
+                       "GLIMMER_SPEC_ADAPTIVE_CTX", "GLIMMER_SPEC_RECYCLE",
+                       "GLIMMER_SPEC_LATTICE_REUSE", "GLIMMER_W8A8_MAX_M_SLICE",
+                       "GLIMMER_W8A8_TRIM_ON_DECODE", "GLIMMER_DFLASH_SMART_PRUNE",
+                       "smallops_attn_q8blk_maskfree_sparge"):
+            self.assertIn(marker, patch, marker)
+        for line in patch.splitlines():
+            if line.startswith("+") and not line.startswith("+++"):
+                self.assertEqual(line.rstrip("\n"), line.rstrip(),
+                                 "trailing whitespace in added patch line")
+
     def test_v060_summary_schema(self):
         d = load_json("results/v060_rtx3090_full_summary.json")
         self.assertEqual(d["release"], "v0.6.0")
@@ -280,7 +297,7 @@ class RepoTests(unittest.TestCase):
         for rel in ("bench/fast_roi_bench.py", "tests/test_fast_roi_bench.py",
                     "scripts/build_glimmer_pmi.py", "proofs/verify_cascade_lse.py",
                     "proofs/verify_q4u_wht256.py", "proofs/verify_u4_p2_p1.py",
-                    "proofs/verify_ze_suffix.py"):
+                    "proofs/verify_ze_suffix.py", "proofs/verify_v080_perf_pack.py"):
             with self.subTest(file=rel):
                 py_compile.compile(str(ROOT / rel), doraise=True)
 
@@ -294,6 +311,8 @@ class RepoTests(unittest.TestCase):
              ("=== u4 P=2 / P=1 W4A4 accuracy & packing proof", "DONE")),
             ("proofs/verify_ze_suffix.py", [],
              ("=== ZE EXACTNESS ===", "=== SUFFIXDRAFTERV5 ===", "ALL TESTS PASSED")),
+            ("proofs/verify_v080_perf_pack.py", [],
+             ("=== PROOF A:", "=== PROOF D:", "ALL V080 PROOFS PASSED")),
             ("scripts/build_glimmer_pmi.py", ["--self-test"],
              ("PASS GPMI v1 round-trip", "PASS MacKay-Peto PMI",
               "PASS Eq. 4 rescoring", "PASS ZE losslessness",

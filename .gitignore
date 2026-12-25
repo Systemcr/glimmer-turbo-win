@@ -6,4 +6,5 @@
 *.pyc
 *.log
 bench/eval_cache/
+/dist/
 

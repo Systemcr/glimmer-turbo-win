@@ -36,6 +36,8 @@ $V070SrpfPatch = Join-Path $Root 'patches\glimmer-v070-srpf-sched.patch'
 $V070SrpfPatchSha = 'ae1632c6cf2e71834906247c84a051a2b779e6b66357e1f28ff4e1114c9437a2'
 $V073SwaDonorPatch = Join-Path $Root 'patches\glimmer-v073-swa-donor-guard.patch'
 $V073SwaDonorPatchSha = 'acc27763b9c6775a07ac51d3d347f98c65eab4b01973be639a560035b5e94a67'
+$V080PerfPatch = Join-Path $Root 'patches\glimmer-v080-perf-pack.patch'
+$V080PerfPatchSha = '4d12a658797ea240694625d7f19eb9fdd57f0a9b384fdf619e21e0f8be1071a6'
 $Downloads = Join-Path $Root 'downloads'
 $Source = Join-Path $Root 'llama.cpp'
 if (-not $BuildDir) { $BuildDir = Join-Path $Source 'build' }
@@ -76,7 +78,16 @@ function Find-VsVars {
     $cmake = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
     $ninja = Join-Path $vsPath 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe'
     if (-not (Test-Path $cmake)) { $cmake = (Get-Command cmake.exe -ErrorAction SilentlyContinue).Source }
+    if (-not $cmake) {
+        $cmake = (Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    }
     if (-not (Test-Path $ninja)) { $ninja = (Get-Command ninja.exe -ErrorAction SilentlyContinue).Source }
+    if (-not $ninja) {
+        $ninja = (Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio\*\*\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja\ninja.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    }
+    if (-not $ninja) {
+        $ninja = (Get-ChildItem "$env:LOCALAPPDATA\Programs\Python\*\Scripts\ninja.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    }
     if (-not $cmake) { throw 'CMake 3.25+ not found (install VS CMake tools or CMake on PATH).' }
     if (-not $ninja) { throw 'Ninja not found (install VS CMake tools or Ninja on PATH).' }
     return @{ VcVars = $vcvars; CMake = $cmake; Ninja = $ninja }
@@ -129,6 +140,9 @@ if ($gotV070Srpf -ne $V070SrpfPatchSha) { throw "glimmer-v070-srpf-sched.patch S
 if (-not (Test-Path -LiteralPath $V073SwaDonorPatch)) { throw "missing v0.7.3 SWA donor guard patch: $V073SwaDonorPatch" }
 $gotV073SwaDonor = Get-FileSha256 $V073SwaDonorPatch
 if ($gotV073SwaDonor -ne $V073SwaDonorPatchSha) { throw "glimmer-v073-swa-donor-guard.patch SHA-256 mismatch: expected $V073SwaDonorPatchSha got $gotV073SwaDonor" }
+if (-not (Test-Path -LiteralPath $V080PerfPatch)) { throw "missing v0.8.0 perf pack patch: $V080PerfPatch" }
+$gotV080Perf = Get-FileSha256 $V080PerfPatch
+if ($gotV080Perf -ne $V080PerfPatchSha) { throw "glimmer-v080-perf-pack.patch SHA-256 mismatch: expected $V080PerfPatchSha got $gotV080Perf" }
 
 $needExtract = $ForceReextract -or -not (Test-Path (Join-Path $Source 'src\llama-q4u.h'))
 if ($needExtract) {
@@ -225,6 +239,16 @@ if (-not $v073SwaDonorMarker) {
     & git -C $Source apply --whitespace=error-all $V073SwaDonorPatch
     if ($LASTEXITCODE -ne 0) { throw 'glimmer-v073-swa-donor-guard.patch failed to apply' }
 }
+$v080PerfMarker = Test-Path -LiteralPath (Join-Path $Source 'common\spec-recycle.h')
+if (-not $v080PerfMarker) {
+    Write-Host '[build] applying glimmer-v080-perf-pack.patch...'
+    & git -C $Source apply --whitespace=error-all $V080PerfPatch
+    if ($LASTEXITCODE -ne 0) { throw 'glimmer-v080-perf-pack.patch failed to apply' }
+}
+if (-not (Test-Path -LiteralPath (Join-Path $Source 'common\spec-recycle.h'))) { throw 'v0.8.0 spec-recycle.h missing' }
+if (-not (Select-String -LiteralPath (Join-Path $Source 'ggml\src\ggml-cuda\smallops.cu') -Pattern 'smallops_attn_q8blk_maskfree_sparge' -Quiet)) { throw 'v0.8.0 SpargeAttn kernel missing' }
+if (-not (Select-String -LiteralPath (Join-Path $Source 'ggml\src\ggml-cuda\glimmer-prefill-w8a8.cu') -Pattern 'GLIMMER_W8A8_MAX_M_SLICE' -Quiet)) { throw 'v0.8.0 W8A8 sub-tiling missing' }
+if (-not (Select-String -LiteralPath (Join-Path $Source 'tools\server\server-context.cpp') -Pattern 'GLIMMER_DFLASH_SMART_PRUNE' -Quiet)) { throw 'v0.8.0 smart prune missing' }
 if (-not (Select-String -LiteralPath (Join-Path $Source 'tools\server\server-context.cpp') -Pattern 'has_prefix_cells' -Quiet)) { throw 'v0.7.3 has_prefix_cells marker missing after patch: tools\server\server-context.cpp' }
 if (-not (Select-String -LiteralPath (Join-Path $Source 'tools\mtmd\mtmd.cpp') -Pattern 'zero-fallback' -Quiet)) { throw 'v0.7.0 zero-fallback marker missing after patch: tools\mtmd\mtmd.cpp' }
 if (Select-String -LiteralPath (Join-Path $Source 'tools\mtmd\mtmd.cpp') -Pattern 'enable_cpu_fallback' -Quiet) { throw 'v0.7.0 enable_cpu_fallback still present in tools\mtmd\mtmd.cpp' }
@@ -251,15 +275,15 @@ if (-not (Select-String -LiteralPath (Join-Path $Source 'src\llama-context.h') -
 }
 # Verify the patched CUDA files before an incremental build (prevents silently building an experimental tree).
 $expectedCuda = @{
-    'smallops.cu'             = '8ec42e881b937634655bb0a3d425fdf96b037a112ab052f718efc85d8681b1ae'
-    'smallops-fattn.cuh'      = 'dee3f84edc39d33869156f52e44ccd3591124e4219f0a5504d7f2f9d05fc9e52'
+    'smallops.cu'             = 'e8f8ceb7f0e74c258e1ebbc26d0e2d55619db3f091261b572bbcc2dfbe7d8886'
+    'smallops-fattn.cuh'      = 'e70381b33188a2cb4551efa04f01d71975fb4b6b96a0c10b5553b4105d2fb6da'
     'smallops-kernels.cuh'    = '6dd86d2ccc12110d05d1a94b6ebdfdd7e14931b0be74567a8569383f4fcea3eb'
     'u4.cu'                   = 'bf5901ea81f9b63ad5b630e6b4235795afd465a7d7ae5cac5ba7df04430b5a1f'
     'u4-kernels.cuh'          = '085a9e1d5a84279b8889644b48d0330582652716ce21d13fce15a329cadfe2f2'
     'bf16.cu'                 = '89b5d5b781cdbf6a5260b3e044139b8dd748143fa92700902490f1dcd8ee2b2f'
     'bf16.cuh'                = 'cf27ec022a2b46d4323c87ce1e4135e5716e77c59dea4cfa7eae8239d73a0136'
     'batch-copy.cu'           = 'fce09d1db18d57865eb08871c25f4c8727b4de9ca80859350d88861703df0743'
-    'glimmer-prefill-w8a8.cu' = 'ee67ce8c9d70077e0032a1839572b1dfb1578e68b24b07ce34b7e0a2a448e451'
+    'glimmer-prefill-w8a8.cu' = '94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e'
     'hidraft.cu'              = '22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8'
     'hidraft.cuh'             = '7bc92a010a32858c372e96c9eea5083717be45456f4b38c2fa6bf8baee3f00cf'
 }
