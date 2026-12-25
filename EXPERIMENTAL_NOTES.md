@@ -12,6 +12,8 @@ I'm still getting the hang of Git and GitHub, and I was really impressed by how 
 
 ## First Real RTX 3090 Results & What Changed in `v0.8.1-exp`
 
+> Full side-by-side tables (including the `v0.8.1-exp` Meta INT4 validation, Unsloth `v0.7.3` vs `v0.8.1-exp` `+62.8%` 131K decode table, and `50/50` vs `49/50` GSM8K/HumanEval quality shootout) are in **[BENCHMARK_3090_RESULTS.md](BENCHMARK_3090_RESULTS.md)**.
+
 ### 1. Model Quant: Official Meta INT4 (`Q4_K`) vs Unsloth (`UD-Q4_K_XL`) on `v0.7.3` (`1m` mode)
 
 | Metric | Meta INT4 (`Q4_K`) | Unsloth (`UD-Q4_K_XL`) | Winner |
