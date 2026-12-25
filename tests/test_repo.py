@@ -20,7 +20,7 @@ EXPECTED = {
     "patches/glimmer-v070-zero-fallback.patch": "f3f96b80758d7f0d1b69f67cf4bb677ca446018b6d951c082ca467d3e4c5d908",
     "patches/glimmer-v070-srpf-sched.patch": "ae1632c6cf2e71834906247c84a051a2b779e6b66357e1f28ff4e1114c9437a2",
     "patches/glimmer-v073-swa-donor-guard.patch": "acc27763b9c6775a07ac51d3d347f98c65eab4b01973be639a560035b5e94a67",
-    "patches/glimmer-v080-perf-pack.patch": "4d12a658797ea240694625d7f19eb9fdd57f0a9b384fdf619e21e0f8be1071a6",
+    "patches/glimmer-v080-perf-pack.patch": "7f9fd91a607f1a140840678fea2de8d0cec255e90c9fd3601a976d0eac74fd97",
 }
 EXPECTED_RELEASE = {
     "release": "v0.7.3",
@@ -69,7 +69,7 @@ class RepoTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn("e922afc6eaafefa3aafe1ef5a806643171b46841", build)
         self.assertIn("f49fc1fd6fb450aa0e2bb1cfdf26530606913c2cd7f6228a3816d499f228ea89", build)
-        self.assertIn("glimmer-prefill-w8a8.cu:94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e", build)
+        self.assertIn("glimmer-prefill-w8a8.cu:6a5f6c627bf639b05dc7db7fd1446c823e7c93c6ef99d567c55cc4c1abd2a611", build)
         self.assertIn("hidraft.cu:22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8", build)
         start = (ROOT / "scripts/start.sh").read_text(encoding="utf-8")
         for mode in ("1m", "2m", "512k", "batch64", "batch128", "1m-q8k"):
@@ -166,7 +166,7 @@ class RepoTests(unittest.TestCase):
         self.assertIn("smallops.cu'             = 'e8f8ceb7f0e74c258e1ebbc26d0e2d55619db3f091261b572bbcc2dfbe7d8886'", s)
         self.assertIn("smallops-fattn.cuh'      = 'e70381b33188a2cb4551efa04f01d71975fb4b6b96a0c10b5553b4105d2fb6da'", s)
         self.assertIn("u4.cu'                   = 'bf5901ea81f9b63ad5b630e6b4235795afd465a7d7ae5cac5ba7df04430b5a1f'", s)
-        self.assertIn("glimmer-prefill-w8a8.cu' = '94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e'", s)
+        self.assertIn("glimmer-prefill-w8a8.cu' = '6a5f6c627bf639b05dc7db7fd1446c823e7c93c6ef99d567c55cc4c1abd2a611'", s)
         self.assertIn("hidraft.cu'              = '22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8'", s)
         self.assertIn("cache-type-k-swa", s)
         self.assertIn("glimmer-v030-longctx.patch", s)

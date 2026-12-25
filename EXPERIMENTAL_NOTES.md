@@ -1,4 +1,4 @@
-# Experimental Notes (`v0.8.0-exp` on RTX 3090)
+# Experimental Notes (`v0.8.1-exp` on RTX 3090)
 
 Hey! Just putting this here so it's clear what this fork is and isn't.
 
@@ -7,7 +7,40 @@ I'm still getting the hang of Git and GitHub, and I was really impressed by how 
 - **Official repo (use this if you want stable):** https://github.com/ApatheticMioz/glimmer-turbo-win
 - **This fork (experimental tinkering):** https://github.com/Systemcr/glimmer-turbo-win
 - **Target card:** RTX 3090 24 GB (`sm_86`) only. Everything is compiled with `-Arch 86` and portable AVX2 (`0` AVX-512 `zmm` instructions).
-- **Nothing in the official `v0.7.3` benchmarks below belongs to Patch #11** — those numbers are from upstream's `README.md`. I haven't run full model-weight benchmarks of `v0.8.0-exp` on my 3090 yet.
+
+---
+
+## First Real RTX 3090 Results & What Changed in `v0.8.1-exp`
+
+### 1. Model Quant: Official Meta INT4 (`Q4_K`) vs Unsloth (`UD-Q4_K_XL`) on `v0.7.3` (`1m` mode)
+
+| Metric | Meta INT4 (`Q4_K`) | Unsloth (`UD-Q4_K_XL`) | Winner |
+|---|---:|---:|---|
+| Peak VRAM / min free | `22,696 / 1,631 MiB` | `23,452 / 875 MiB` | **INT4 (`+756 MiB` free)** |
+| Short cold decode (512 / 96) | `806.53 t/s` | `627.56 t/s` | **INT4 (`+28.5%`)** |
+| 32K cold prefill | `2,489.5 t/s` | `1,616.7 t/s` | **INT4 (`+54.0%`)** |
+| 32K cold decode | `97.45 t/s` | `74.24 t/s` | **INT4 (`+31.3%`)** |
+| Swarm (`N=8`, 16K) prompt | `1,953.3 t/s` | `1,348.9 t/s` | **INT4 (`+44.8%`)** |
+
+### 2. Long-Context Decode Breakthrough in `v0.8.0-exp` (Meta INT4, `1m` mode, `TRIM_ON_DECODE=0`)
+
+| Workload | Official `v0.7.3` | Fork `v0.8.0-exp` | Delta |
+|---|---:|---:|---|
+| **131K (`129,551` tok) decode** | `153.85 t/s` | **`167.03 t/s`** | **`+8.6%`** |
+| **524K (`524,826` tok) needle decode** | `81.70 t/s` | **`101.31 t/s`** | **`+24.0%`** (needle recalled on both!) |
+| **524K draft acceptance / mean len** | `20.3%` / `3.94` | **`26.7%` / `4.85`** | **`+6.4 pp` / `+0.91 tok/step`** |
+| **524K VRAM** | `22,680 MiB` | `22,686 MiB` | `+6 MiB` |
+
+### 3. Bugs Caught in `v0.8.0-exp` & Fixed in `v0.8.1-exp`
+
+Running on real RTX 3090 hardware caught two bugs/regressions in our first `v0.8.0-exp` defaults — both are fixed in `v0.8.1-exp`:
+1. **CUDA Graph stream-capture crash (`GLIMMER_W8A8_TRIM_ON_DECODE`):** calling `cudaStreamSynchronize`/`cudaFree` on decode entry crashed when `ggml-cuda` was capturing a decode CUDA Graph (`operation not permitted when stream is capturing`). Fixed by guarding with `cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess && cap == cudaStreamCaptureStatusNone` and defaulting `GLIMMER_W8A8_TRIM_ON_DECODE=0`.
+2. **Short/32K prefill & 2K decode regressions:**
+   - Lowering `GLIMMER_PREFILL_W8A8_MIN_M` `768 -> 128` hurt 512-tok prefill (`-52.6%`) because `u4_mul_mat_s8` beats W8A8 below `M=768` on RTX 3090. Restored default to `768`.
+   - Enabling `GLIMMER_W8A8_LT=1` (36 live `cublasLt` timing GEMMs on every unseen `M_tail`), `GLIMMER_W8A8_FUSE_MULTI=1`, and `GLIMMER_W8A8_MAX_M_SLICE=1024` added cold-prefill overhead (`-7.6%` at 32K, `-3.0%` at 131K). Restored all three to opt-in (`0`) by default.
+   - Short-context (`pos0 < 7680`) `16 -> 32` tree expansion regressed `N=1 2K` decode (`-19.4%`). Moved behind opt-in `GLIMMER_SPEC_ADAPTIVE_SHORT=1` (default `0`), keeping `>= 131K` grow steepening ON.
+
+All proven long-context winners stay **ON by default** in `v0.8.1-exp`: `GLIMMER_ZE_CALIBRATED=1`, `GLIMMER_TREE_ECHO=1`, `GLIMMER_SPEC_ADAPTIVE_CTX=1` (`>= 131K` grow), `GLIMMER_SPEC_RECYCLE=1`, `GLIMMER_SPEC_LATTICE_REUSE=1`, `GLIMMER_DFLASH_SMART_PRUNE=1`, `GLIMMER_SPARGE_PV=1`.
 
 ---
 

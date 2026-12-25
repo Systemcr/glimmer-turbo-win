@@ -388,7 +388,7 @@ index b8e6fee..c6603c0 100644
      std::vector<float> model;
  };
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index d15d579..aaf259e 100644
+index d15d579..ff52938 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -11,6 +11,7 @@
@@ -634,7 +634,7 @@ index d15d579..aaf259e 100644
                  continue;
              }
  
-@@ -2220,19 +2398,45 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -2220,19 +2398,47 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
          }
      }
  
@@ -660,12 +660,14 @@ index d15d579..aaf259e 100644
 +            opt.draw   = !ze_cal;
 +        }
 +        // Bastion (arXiv:2605.29727) context-adaptive tree budget:
-+        // - At short context (< 7680, below W16 n_batches=120), lift 16 -> 32 adaptive
-+        //   when server-context already reserved >= 31 draft slots (stays in single-wave u4<3>).
++        // - At short context (< 7680), lifting 16 -> 32 regressed 2K decode on RTX 3090, so
++        //   it is opt-in via GLIMMER_SPEC_ADAPTIVE_SHORT=1 (default OFF).
 +        // - At ultra-long context (>= 131072), steepen grow thresholds so low-probability
 +        //   outer branches stop early when global KV bandwidth dominates step time.
 +        if (env_flag_default_on("GLIMMER_SPEC_ADAPTIVE_CTX")) {
-+            if (opt.n_nodes == 16 && dp.pos0 < 7680 && dp.n_max >= 31 &&
++            const char * e_short = getenv("GLIMMER_SPEC_ADAPTIVE_SHORT");
++            const bool adaptive_short = e_short != nullptr && e_short[0] != '\0' && atoi(e_short) != 0;
++            if (adaptive_short && opt.n_nodes == 16 && dp.pos0 < 7680 && dp.n_max >= 31 &&
 +                params.ctx_tgt != nullptr && dp.pos0 + 32 < (llama_pos) llama_n_ctx_seq(params.ctx_tgt)) {
 +                opt.n_nodes = 32;
 +                if (opt.grow[0] <= 0.0f && opt.grow[1] <= 0.0f && opt.grow[2] <= 0.0f) {
@@ -684,7 +686,7 @@ index d15d579..aaf259e 100644
          }
  
          auto & rng     = dflash2_rng[seq_id];
-@@ -2258,9 +2462,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+@@ -2258,9 +2464,17 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                  return res;
              });
  
@@ -703,7 +705,7 @@ index d15d579..aaf259e 100644
  };
  
 diff --git a/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu b/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
-index 5bb8b3a..6a53e6a 100644
+index 5bb8b3a..a84a627 100644
 --- a/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
 +++ b/ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
 @@ -1245,10 +1245,8 @@ static bool glimmer_lt_gemm_i8(ggml_backend_cuda_context & ctx,
@@ -715,11 +717,11 @@ index 5bb8b3a..6a53e6a 100644
 -        return e != nullptr && e[0] && atoi(e) != 0;
 -    }();
 +    const char * e_lt = getenv("GLIMMER_W8A8_LT");
-+    const bool use_lt = e_lt == nullptr || !e_lt[0] || atoi(e_lt) != 0;
++    const bool use_lt = e_lt != nullptr && e_lt[0] && atoi(e_lt) != 0;
      if (!use_lt) {
          return false;
      }
-@@ -1372,12 +1370,16 @@ static size_t glimmer_align256(const size_t v) {
+@@ -1372,6 +1370,10 @@ static size_t glimmer_align256(const size_t v) {
      return (v + 255) & ~((size_t) 255);
  }
  
@@ -730,29 +732,26 @@ index 5bb8b3a..6a53e6a 100644
  bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
                                ggml_cuda_u4_plan & plan,
                                const ggml_cuda_u4_source * source) {
-     // Read the knobs on every call: callers (and the unit test) toggle
-     // them between runs in one process.
--    const int min_m = glimmer_prefill_w8a8_env_i32("GLIMMER_PREFILL_W8A8_MIN_M", 768);
-+    const int min_m = glimmer_prefill_w8a8_env_i32("GLIMMER_PREFILL_W8A8_MIN_M", 128);
-     if (min_m <= 0) {
-         return false; // 0 disables the path
-     }
-@@ -1407,6 +1409,14 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+@@ -1407,6 +1409,18 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
      const int K = (int) x->ne[0];
      const int M = (int) x->ne[1];
      if (M < min_m) {
 +        if (s_w8a8_scratch != nullptr && s_w8a8_scratch_device == ctx.device &&
-+                glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_TRIM_ON_DECODE", 1) != 0) {
-+            CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
-+            CUDA_CHECK(cudaFree(s_w8a8_scratch));
-+            s_w8a8_scratch = nullptr;
-+            s_w8a8_scratch_bytes = 0;
-+            s_w8a8_scratch_device = -1;
++                glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_TRIM_ON_DECODE", 0) != 0) {
++            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
++            if (cudaStreamIsCapturing(ctx.stream(), &cap) == cudaSuccess &&
++                    cap == cudaStreamCaptureStatusNone) {
++                CUDA_CHECK(cudaStreamSynchronize(ctx.stream()));
++                CUDA_CHECK(cudaFree(s_w8a8_scratch));
++                s_w8a8_scratch = nullptr;
++                s_w8a8_scratch_bytes = 0;
++                s_w8a8_scratch_device = -1;
++            }
 +        }
          return false;
      }
      const int nu = K / 256;
-@@ -1454,10 +1464,7 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+@@ -1454,10 +1468,7 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
                  }
              }
          }
@@ -760,15 +759,15 @@ index 5bb8b3a..6a53e6a 100644
 -            const char * e = getenv("GLIMMER_W8A8_FUSE_MULTI");
 -            return e != nullptr && e[0] && atoi(e) != 0;
 -        }();
-+        const bool allow_multi = glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_FUSE_MULTI", 1) != 0;
++        const bool allow_multi = glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_FUSE_MULTI", 0) != 0;
          if (allow_multi && plan.mats.n > 1 && sum_N <= 16384) {
              N_work = sum_N;
              fuse_multi = true;
-@@ -1491,12 +1498,19 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+@@ -1491,12 +1502,19 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
                     glimmer_align256(x_down_bytes) +
                     glimmer_align256(w_scale_bytes) + glimmer_align256(x_scale_bytes) +
                     glimmer_align256(x_down_scale_bytes) + lt_ws_bytes;
-+    const int max_m_slice = glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_MAX_M_SLICE", 1024);
++    const int max_m_slice = glimmer_prefill_w8a8_env_i32("GLIMMER_W8A8_MAX_M_SLICE", 0);
      size_t c_cap = std::min<size_t>((size_t) 256 * 1024 * 1024,
                                      budget > fixed ? budget - fixed : 0);
 -    int tile_M = (int) std::min<size_t>(c_cap / ((size_t) N_work * sizeof(int32_t)), (size_t) M);
@@ -787,7 +786,7 @@ index 5bb8b3a..6a53e6a 100644
          fuse_down = false;
          fixed = glimmer_align256((size_t) N_work * K) + glimmer_align256(x_bytes) +
                  glimmer_align256((size_t) N_work * sizeof(float)) + glimmer_align256(x_scale_bytes) +
-@@ -1504,27 +1518,28 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+@@ -1504,27 +1522,28 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
          c_cap = std::min<size_t>((size_t) 256 * 1024 * 1024,
                                   budget > fixed ? budget - fixed : 0);
          tile_M = (int) std::min<size_t>(c_cap / ((size_t) N_work * sizeof(int32_t)), (size_t) M);
@@ -828,7 +827,7 @@ index 5bb8b3a..6a53e6a 100644
          }
          size_t free_b = 0, total_dev_b = 0;
          if (cudaMemGetInfo(&free_b, &total_dev_b) == cudaSuccess) {
-@@ -1534,15 +1549,15 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+@@ -1534,15 +1553,15 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
                  return false;
              }
          }
@@ -849,7 +848,7 @@ index 5bb8b3a..6a53e6a 100644
      if (raw == nullptr) {
          return false;
      }
-@@ -1598,17 +1613,24 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
+@@ -1598,17 +1617,24 @@ bool glimmer_prefill_w8a8_try(ggml_backend_cuda_context & ctx,
              glimmer_launch_dequant(plan.mats.w[1], tiles_full, nu, K, W_i8, w_row_scale, N_part, N_part, stream, tile_off);
  
              if (fuse_down) {

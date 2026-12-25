@@ -37,7 +37,7 @@ $V070SrpfPatchSha = 'ae1632c6cf2e71834906247c84a051a2b779e6b66357e1f28ff4e1114c9
 $V073SwaDonorPatch = Join-Path $Root 'patches\glimmer-v073-swa-donor-guard.patch'
 $V073SwaDonorPatchSha = 'acc27763b9c6775a07ac51d3d347f98c65eab4b01973be639a560035b5e94a67'
 $V080PerfPatch = Join-Path $Root 'patches\glimmer-v080-perf-pack.patch'
-$V080PerfPatchSha = '4d12a658797ea240694625d7f19eb9fdd57f0a9b384fdf619e21e0f8be1071a6'
+$V080PerfPatchSha = '7f9fd91a607f1a140840678fea2de8d0cec255e90c9fd3601a976d0eac74fd97'
 $Downloads = Join-Path $Root 'downloads'
 $Source = Join-Path $Root 'llama.cpp'
 if (-not $BuildDir) { $BuildDir = Join-Path $Source 'build' }
@@ -283,7 +283,7 @@ $expectedCuda = @{
     'bf16.cu'                 = '89b5d5b781cdbf6a5260b3e044139b8dd748143fa92700902490f1dcd8ee2b2f'
     'bf16.cuh'                = 'cf27ec022a2b46d4323c87ce1e4135e5716e77c59dea4cfa7eae8239d73a0136'
     'batch-copy.cu'           = 'fce09d1db18d57865eb08871c25f4c8727b4de9ca80859350d88861703df0743'
-    'glimmer-prefill-w8a8.cu' = '94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e'
+    'glimmer-prefill-w8a8.cu' = '6a5f6c627bf639b05dc7db7fd1446c823e7c93c6ef99d567c55cc4c1abd2a611'
     'hidraft.cu'              = '22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8'
     'hidraft.cuh'             = '7bc92a010a32858c372e96c9eea5083717be45456f4b38c2fa6bf8baee3f00cf'
 }

@@ -27,7 +27,7 @@
 >
 > I'm pretty new to Git and GitHub, so I forked the official **[ApatheticMioz/glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win)** repo here to have a safe place to learn, tinker, and test out a few RTX 3090 (`sm_86`) inference ideas without messing with the original project.
 >
-> If you're looking for the stable, official build, definitely grab it from **[ApatheticMioz/glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win)**. If you want to follow along with what I'm testing in this experimental `v0.8.0-exp` branch (Patch #11), check out **[EXPERIMENTAL_NOTES.md](EXPERIMENTAL_NOTES.md)** — it has the rough notes, what's been checked so far, what I still need to benchmark on my 3090, and how to turn any tweak back off for A/B runs.
+> If you're looking for the stable, official build, definitely grab it from **[ApatheticMioz/glimmer-turbo-win](https://github.com/ApatheticMioz/glimmer-turbo-win)**. If you want to follow along with what I'm testing in this experimental `v0.8.1-exp` branch (Patch #11 — including early RTX 3090 benchmarks showing **`+24.0%` decode at 524K context**, plus the `v0.8.0-exp` fixes), check out **[EXPERIMENTAL_NOTES.md](EXPERIMENTAL_NOTES.md)**.
 
 `glimmer-turbo-win` packages pinned `llama.cpp` (`e922afc6`) plus **10 audited patches**, portable AVX2 CPU binaries (`0` AVX-512 `zmm` instructions), CPU-checked kernel proofs, and launch presets aligned with **[Glimmer Forge](https://github.com/ApatheticMioz/glimmer-forge)**. It builds on [NevermindNilas/glimmer-turbo](https://github.com/NevermindNilas/glimmer-turbo) and targets a single **24 GB RTX 3090 (`sm_86`)**.
 

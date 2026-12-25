@@ -114,7 +114,7 @@ jobs:
           done
           cd "$stage"
           sha256sum -c <<'EOF'
-          94160f7a229fde2d5370a5e9944e51a417458002e6a4699dce873272c4a3481e  ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
+          6a5f6c627bf639b05dc7db7fd1446c823e7c93c6ef99d567c55cc4c1abd2a611  ggml/src/ggml-cuda/glimmer-prefill-w8a8.cu
           22bef9623c7ea6ab7cf0846be0c652ae7dac67915776dbd7be8847964d0597a8  ggml/src/ggml-cuda/hidraft.cu
           e8f8ceb7f0e74c258e1ebbc26d0e2d55619db3f091261b572bbcc2dfbe7d8886  ggml/src/ggml-cuda/smallops.cu
           bf5901ea81f9b63ad5b630e6b4235795afd465a7d7ae5cac5ba7df04430b5a1f  ggml/src/ggml-cuda/u4.cu
